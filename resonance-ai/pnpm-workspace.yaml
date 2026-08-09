@@ -1,0 +1,5 @@
+packages:
+  # Application services
+  - "apps/*"
+  # Shared internal packages
+  - "packages/*"

@@ -1,0 +1,148 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────
+# Resonance AI — Local Development Orchestration
+# ─────────────────────────────────────────────
+# Usage:
+#   docker-compose up --build          # Build and start all services
+#   docker-compose up api parser       # Start only backend services
+#   docker-compose logs -f web         # Tail specific service logs
+# ─────────────────────────────────────────────
+
+networks:
+  resonance_net:
+    driver: bridge
+
+services:
+
+  # ─────────────────────────────────────────────
+  # Next.js Frontend (App Router)
+  # ─────────────────────────────────────────────
+  web:
+    container_name: resonance_web
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      target: development
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - NEXT_PUBLIC_SUPABASE_URL=${NEXT_PUBLIC_SUPABASE_URL}
+      - NEXT_PUBLIC_SUPABASE_ANON_KEY=${NEXT_PUBLIC_SUPABASE_ANON_KEY}
+      - NEXT_PUBLIC_CF_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_CF_TURNSTILE_SITE_KEY}
+      - NEXT_PUBLIC_API_BASE_URL=http://api:4000
+      - NEXT_PUBLIC_WS_URL=ws://api:4000
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - resonance_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # ─────────────────────────────────────────────
+  # Node.js Express + WebSocket Orchestrator
+  # ─────────────────────────────────────────────
+  api:
+    container_name: resonance_api
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+      target: development
+    ports:
+      - "4000:4000"
+    environment:
+      - NODE_ENV=development
+      - PORT=4000
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET}
+      - CF_TURNSTILE_SECRET_KEY=${CF_TURNSTILE_SECRET_KEY}
+      - PARSER_SERVICE_URL=http://parser:8000
+      - JSEARCH_API_KEY=${JSEARCH_API_KEY}
+      # Job ingestion cron schedule (default: every 6 hours)
+      - JOB_CRON_SCHEDULE=0 */6 * * *
+      # Redis for WebSocket session state (optional: upgrade path)
+      # - REDIS_URL=redis://redis:6379
+    volumes:
+      - ./apps/api:/app
+      - /app/node_modules
+      - ./packages/shared-types:/packages/shared-types
+    depends_on:
+      parser:
+        condition: service_healthy
+    networks:
+      - resonance_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # ─────────────────────────────────────────────
+  # Python FastAPI Parsing Microservice
+  # ─────────────────────────────────────────────
+  parser:
+    container_name: resonance_parser
+    build:
+      context: ./apps/parser
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - SUPABASE_URL=${SUPABASE_URL}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
+      - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET}
+      - ENVIRONMENT=development
+      # PDF safety limits
+      - MAX_PDF_PAGES=50
+      - MAX_PDF_SIZE_MB=10
+    volumes:
+      - ./apps/parser:/app
+    networks:
+      - resonance_net
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  # ─────────────────────────────────────────────
+  # Redis (Optional — WebSocket Session Scaling)
+  # Uncomment when scaling API to multiple replicas
+  # ─────────────────────────────────────────────
+  # redis:
+  #   container_name: resonance_redis
+  #   image: redis:7.2-alpine
+  #   ports:
+  #     - "6379:6379"
+  #   command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+  #   volumes:
+  #     - redis_data:/data
+  #   networks:
+  #     - resonance_net
+  #   restart: unless-stopped
+  #   healthcheck:
+  #     test: ["CMD", "redis-cli", "--no-auth-warning", "-a", "${REDIS_PASSWORD}", "ping"]
+  #     interval: 10s
+  #     timeout: 3s
+  #     retries: 5
+
+# volumes:
+#   redis_data:

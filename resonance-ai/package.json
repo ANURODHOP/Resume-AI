@@ -1,0 +1,30 @@
+{
+  "name": "resonance-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Resonance AI — End-to-End Career Pipeline Platform (Monorepo Root)",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "start": "turbo run dev",
+    "lint": "turbo run lint",
+    "type-check": "turbo run type-check",
+    "test": "turbo run test",
+    "clean": "turbo run clean && rimraf node_modules",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,css,md}\" --ignore-path .gitignore",
+    "docker:up": "docker-compose up --build",
+    "docker:down": "docker-compose down --remove-orphans",
+    "docker:logs": "docker-compose logs -f"
+  },
+  "devDependencies": {
+    "turbo": "^2.0.0",
+    "prettier": "^3.3.0",
+    "rimraf": "^5.0.0",
+    "typescript": "^5.4.5"
+  },
+  "packageManager": "pnpm@9.4.0"
+}
