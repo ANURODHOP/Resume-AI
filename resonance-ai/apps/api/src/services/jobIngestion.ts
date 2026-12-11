@@ -3,7 +3,7 @@ import cron from 'node-cron';
 import { config } from '../config.js';
 import { logger } from '../lib/logger.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
-import { generateEmbedding } from './gemini.js';
+import { embedTextWithML } from './mlClient.js';
 
 // ─── JSearch API Response Types ───────────────────────────────────────────────
 type JSearchJob = {
@@ -104,7 +104,7 @@ export async function ingestJobs(
 
       // Generate embedding from title + description
       const textToEmbed = `${normalized.title}\n${normalized.company}\n${normalized.description}`;
-      const embedding = await generateEmbedding(textToEmbed);
+      const embedding = await embedTextWithML(textToEmbed, 768);
 
       // Upsert to DB — ON CONFLICT external_id updates embedding and metadata
       const { error } = await supabase.from('jobs').upsert(

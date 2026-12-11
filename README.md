@@ -1,95 +1,145 @@
-# Resonance AI
+# ResonanceAI — ML-Powered Resume Analysis & Job Matching Platform
 
-Resonance AI is an AI-powered career platform designed to help job seekers improve every stage of their job search—from building a stronger resume to preparing for real technical interviews.
+ResonanceAI is a full-stack career-intelligence platform that evaluates resumes against job descriptions using a **trained supervised machine learning pipeline**, **spaCy NLP skill extraction**, **Sentence Transformer semantic embeddings**, and an **independent ATS compatibility engine**—paired with live job discovery and a clean, modern SaaS interface.
 
-The platform uses modern AI models to analyze resumes, provide ATS optimization suggestions, recommend better wording, match users with relevant job opportunities, and simulate realistic AI-powered mock interviews tailored to each user's background.
+---
 
-## Key Features
+## Architecture Overview
 
-### 📄 AI Resume Analysis
-- Upload your resume in PDF or DOCX format.
-- Automatically extract and structure resume information.
-- Generate an ATS compatibility score.
-- Identify missing keywords, weak sections, and formatting issues.
-- Receive detailed explanations for every recommendation.
+```text
+resonance-ai/
+├── apps/
+│   ├── web/                  # Next.js 14 (App Router), React 18, TypeScript, Tailwind CSS
+│   └── api/                  # Node.js Express API gateway & orchestrator (Supabase + local dev mode)
+├── ml-service/               # Python FastAPI ML & Document Intelligence Service
+│   ├── resume_parser/        # PyMuPDF, pdfplumber, python-docx, Tesseract OCR fallback
+│   ├── skill_extraction/     # spaCy PhraseMatcher + 150+ skill taxonomy & JD parser
+│   ├── embeddings/           # Sentence Transformers (all-MiniLM-L6-v2)
+│   ├── feature_engineering/  # 12 leak-free semantic, skill, experience, project & lexical features
+│   ├── ats_checker/          # Independent 7-dimension ATS parsing & keyword audit
+│   ├── datasets/             # Hugging Face dataset preparation & group-split leakage prevention
+│   ├── training/             # Cross-validated comparison (LogReg, RandomForest, XGBoost, LightGBM)
+│   ├── evaluation/           # Metrics, confusion matrices, ROC, calibration & feature plots
+│   ├── inference/            # Saved model loader & explainable feature attribution
+│   └── models/               # Saved model artifact (best_model.joblib) & model_metadata.json
+├── packages/
+│   └── shared-types/         # Shared Zod schemas & TypeScript contracts
+└── supabase/
+    └── migrations/           # PostgreSQL + pgvector + RLS migrations (001 through 012)
+```
 
-### ✨ AI Resume Optimization
-- Improve resume bullet points using AI.
-- View side-by-side text replacement suggestions.
-- Optimize resumes for ATS systems without losing readability.
-- Tailor resumes for specific job descriptions.
+---
 
-### 💼 Job Discovery
-- Browse available job opportunities.
-- View detailed job descriptions and required skills.
-- Apply directly to relevant positions.
-- Compare your resume against job requirements.
+## Machine Learning Pipeline
 
-### 🎯 Resume Match Scoring
-- Measure how well your resume matches a selected job.
-- Receive a compatibility percentage.
-- Discover missing skills and recommended improvements.
-- Understand why your score was assigned.
+1. **Document Parsing (`ml-service/resume_parser/`)**:
+   - Supports **PDF** (`PyMuPDF` + `pdfplumber` table scan + `pytesseract` OCR fallback for scanned PDFs) and **DOCX** (`python-docx` including paragraphs, tables, headers, and DrawingML textboxes).
+   - Extracts contact details, normalized skills, experience entries (with overlapping interval merging for `total_experience` years), projects, education, certifications, achievements, and layout metadata.
 
-### 🎤 AI Mock Interviews
-Practice interviews that closely simulate real hiring processes.
+2. **Skill Extraction & Normalization (`ml-service/skill_extraction/`)**:
+   - Uses `spaCy` (`en_core_web_sm`) `PhraseMatcher` + boundary-safe regex rules to normalize aliases (e.g., `React.js` / `ReactJS` → `React`, `Postgres` → `PostgreSQL`, `K8s` → `Kubernetes`) across 7 categories (`programming_languages`, `frameworks`, `databases`, `cloud`, `tools`, `soft_skills`, `domain_skills`).
+   - Splits job descriptions into **Required** vs. **Preferred** qualifications, minimum years of experience, and education requirements.
 
-The interview system generates personalized questions using your resume, including:
+3. **Semantic Matching (`ml-service/embeddings/`)**:
+   - Uses `sentence-transformers/all-MiniLM-L6-v2` to compute cosine similarity across full documents, skill stacks, experience sections, projects, education, and role titles.
 
-- Behavioral interview questions
-- Technical questions
-- Skill-specific questions (React, Java, Python, etc.)
-- Project-based discussions
-- Experience-based follow-up questions
+4. **Supervised ML Model (`ml-service/training/` & `ml-service/datasets/`)**:
+   - Prepared from `cnamuangtoun/resume-job-description-fit` (7,993 deduplicated pairs across 643 unique resumes and 351 unique job descriptions).
+   - **Leakage prevention**: Grouped strictly by `resume_id` hash (`StratifiedGroupKFold`) so 0% of validation/test resumes appear in training (`5,902 train / 1,054 val / 1,037 test`).
+   - Compares **Logistic Regression**, **Random Forest**, **XGBoost**, and **LightGBM** using 5-fold group CV + validation selection.
+   - Expected compatibility score on a `0–100` scale is computed from calibrated class probabilities (`0 = No Fit`, `50 = Potential Fit`, `100 = Good Fit`), with per-feature attribution explanations.
+   - See `ml-service/datasets/README.md` and `ml-service/evaluation/reports/MODEL_EVALUATION.md` for full dataset documentation and evaluation plots.
 
-Questions are dynamically generated based on your actual skills, projects, and work experience rather than generic interview templates.
+5. **Independent ATS Compatibility Engine (`ml-service/ats_checker/`)**:
+   - Evaluates contact completeness, standard heading recognition, table/multi-column layout risks, text readability/OCR status, length consistency, font/symbol hygiene, and job keyword alignment separately from ML job suitability.
 
-### 🛡️ Interview Proctoring
-The mock interview experience includes an integrated proctoring system to create a realistic interview environment.
+6. **Gemini Separation**:
+   - Gemini is **not** used for resume scoring, job matching, or embeddings.
+   - Optional bullet rewriting (`POST /api/v1/resumes/:id/rewrite`) and mock interview generation remain clearly separated and require `GEMINI_API_KEY` only if used.
 
-Features include:
+---
 
-- Camera verification
-- Phone detection
-- Multiple-person detection
-- Tab switching detection
-- Copy and paste prevention
-- Fullscreen interview mode
-- Session integrity tracking
+## Setup & Running Locally
 
-### 📊 Interview Evaluation
-After each interview, users receive an AI-generated report containing:
+### Prerequisites
+- **Node.js** `>= 20` and **pnpm** `>= 9`
+- **Python** `>= 3.11`
 
-- Overall interview score
-- Technical performance
-- Communication analysis
-- Problem-solving evaluation
-- Personalized strengths
-- Areas for improvement
-- Question-by-question feedback
+### 1. Install Dependencies
 
-### 📈 Skill Progress Tracking
-Track improvement over multiple interviews.
+```bash
+# Install Node workspace packages
+cd resonance-ai
+pnpm install
 
-Monitor:
+# Install Python ML service dependencies & spaCy model
+cd ml-service
+pip install -r requirements.txt
+python -m spacy download en_core_web_sm
+```
 
-- Interview scores
-- Skill ratings
-- Performance history
-- AI recommendations
-- Interview readiness
+### 2. Environment Variables
 
-## Goal
+Copy the example files (all variables work out-of-the-box in local workspace mode without external cloud keys; set Supabase keys for production auth/database/storage):
 
-Resonance AI is designed to be more than a resume checker.
+- `ml-service/.env.example` → `ml-service/.env`
+- `apps/api/.env.example` → `apps/api/.env`
+- `apps/web/.env.local.example` → `apps/web/.env.local`
 
-It serves as an end-to-end AI career assistant that helps users:
+| Variable | Service | Required? | Purpose |
+| :--- | :--- | :--- | :--- |
+| `PORT` | `ml-service` / `api` | No (defaults `8000` / `4000`) | HTTP ports |
+| `ML_SERVICE_URL` | `api` | No (default `http://localhost:8000`) | Python ML service URL |
+| `INTERNAL_SERVICE_SECRET` | `api` & `ml-service` | Production only | Shared HMAC-SHA256 secret |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | `api` & `ml-service` | Production only | Supabase Postgres + Storage (auto-falls back to local `.local-data/` in dev when unset) |
+| `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` | `web` | Production only | Supabase Auth SSR client |
+| `NEXT_PUBLIC_API_URL` | `web` | No (default `http://localhost:4000`) | Node API base URL |
+| `GEMINI_API_KEY` | `api` | Optional | Only for optional Bullet Rewriter & Mock Interview |
+| `ADZUNA_APP_ID`, `ADZUNA_APP_KEY`, `JSEARCH_API_KEY` | `api` | Optional | Additional job feeds (Remotive & Arbeitnow public APIs work with zero keys) |
 
-- Build stronger resumes
-- Optimize resumes for ATS systems
-- Discover relevant job opportunities
-- Prepare for real-world interviews
-- Improve technical and behavioral interview performance
-- Track career growth over time
+### 3. Prepare Dataset & Train ML Model (Optional — pre-trained artifact included in `ml-service/models/`)
 
-By combining resume optimization, job matching, and realistic AI interview practice into a single platform, Resonance AI provides a complete career preparation experience for students, graduates, and experienced professionals.
+```bash
+cd resonance-ai/ml-service
+python datasets/prepare_dataset.py
+python training/train.py
+```
+
+### 4. Start All Services
+
+Open three terminals inside `resonance-ai/`:
+
+```bash
+# Terminal 1 — Python ML Service (http://localhost:8000)
+cd ml-service
+uvicorn main:app --host 0.0.0.0 --port 8000
+
+# Terminal 2 — Node.js Express API (http://localhost:4000)
+pnpm --filter @resonance-ai/api build
+pnpm --filter @resonance-ai/api start
+
+# Terminal 3 — Next.js Frontend (http://localhost:3000)
+pnpm --filter @resonance-ai/web dev
+```
+
+Or run with Docker Compose:
+
+```bash
+docker-compose up --build
+```
+
+---
+
+## Running Tests
+
+```bash
+# Python ML, parser, NLP, ATS & FastAPI tests
+cd resonance-ai/ml-service
+python -m pytest -v
+
+# Node API unit tests & TypeScript checks
+cd resonance-ai
+pnpm --filter @resonance-ai/api test
+pnpm --filter @resonance-ai/api type-check
+pnpm --filter @resonance-ai/web type-check
+```

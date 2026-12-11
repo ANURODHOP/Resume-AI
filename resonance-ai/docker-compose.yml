@@ -69,7 +69,8 @@ services:
       - GEMINI_API_KEY=${GEMINI_API_KEY}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET}
       - CF_TURNSTILE_SECRET_KEY=${CF_TURNSTILE_SECRET_KEY}
-      - PARSER_SERVICE_URL=http://parser:8000
+      - PARSER_SERVICE_URL=http://ml-service:8000
+      - ML_SERVICE_URL=http://ml-service:8000
       - JSEARCH_API_KEY=${JSEARCH_API_KEY}
       # Job ingestion cron schedule (default: every 6 hours)
       - JOB_CRON_SCHEDULE=0 */6 * * *
@@ -80,7 +81,7 @@ services:
       - /app/node_modules
       - ./packages/shared-types:/packages/shared-types
     depends_on:
-      parser:
+      ml-service:
         condition: service_healthy
     networks:
       - resonance_net
@@ -93,12 +94,12 @@ services:
       start_period: 30s
 
   # ─────────────────────────────────────────────
-  # Python FastAPI Parsing Microservice
+  # Python FastAPI ML & Resume Parsing Service
   # ─────────────────────────────────────────────
-  parser:
-    container_name: resonance_parser
+  ml-service:
+    container_name: resonance_ml_service
     build:
-      context: ./apps/parser
+      context: ./ml-service
       dockerfile: Dockerfile
     ports:
       - "8000:8000"
@@ -108,11 +109,10 @@ services:
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY}
       - INTERNAL_SERVICE_SECRET=${INTERNAL_SERVICE_SECRET}
       - ENVIRONMENT=development
-      # PDF safety limits
       - MAX_PDF_PAGES=50
       - MAX_PDF_SIZE_MB=10
     volumes:
-      - ./apps/parser:/app
+      - ./ml-service:/app
     networks:
       - resonance_net
     restart: unless-stopped

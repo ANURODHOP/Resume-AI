@@ -1,29 +1,28 @@
 import type { Metadata } from 'next';
-import { Inter } from 'next/font/google';
+import { Plus_Jakarta_Sans, JetBrains_Mono } from 'next/font/google';
 import './globals.css';
 
-const inter = Inter({
+const plusJakarta = Plus_Jakarta_Sans({
   subsets: ['latin'],
-  variable: '--font-inter',
+  variable: '--font-plus-jakarta',
+  display: 'swap',
+});
+
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ['latin'],
+  variable: '--font-jetbrains-mono',
   display: 'swap',
 });
 
 export const metadata: Metadata = {
-  title: { default: 'Resonance AI — Career Pipeline', template: '%s | Resonance AI' },
+  title: { default: 'ResonanceAI — ML Resume Intelligence & Job Matching', template: '%s | ResonanceAI' },
   description:
-    'AI-powered resume analysis, job matching, bullet rewriting, and mock interview platform.',
-  keywords: ['resume', 'AI', 'career', 'job matching', 'mock interview', 'resume rewriter'],
-  openGraph: {
-    type: 'website',
-    title: 'Resonance AI',
-    description: 'Your AI-powered career co-pilot',
-    siteName: 'Resonance AI',
-  },
+    'Explainable machine-learning resume analysis, ATS compatibility auditing, semantic job matching, and career readiness platform.',
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={inter.variable}>
+    <html lang="en" className={`${plusJakarta.variable} ${jetbrainsMono.variable}`}>
       <body>{children}</body>
     </html>
   );

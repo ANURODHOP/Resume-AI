@@ -3,7 +3,18 @@ import { config } from '../config.js';
 import { logger } from '../lib/logger.js';
 import { z } from 'zod';
 
-const genAI = new GoogleGenerativeAI(config.geminiApiKey);
+let _genAI: GoogleGenerativeAI | null = null;
+function getGenAI(): GoogleGenerativeAI {
+  if (!config.geminiApiKey) {
+    throw new Error(
+      'GEMINI_API_KEY is not configured. Optional text-generation features (bullet rewrite / mock interview) require GEMINI_API_KEY; ML resume scoring works without Gemini.',
+    );
+  }
+  if (!_genAI) {
+    _genAI = new GoogleGenerativeAI(config.geminiApiKey);
+  }
+  return _genAI;
+}
 
 // ─── Retry utility ─────────────────────────────────────────────────────────────
 
@@ -70,15 +81,15 @@ const BulletRewriteOutputSchema = z.object({
 export type BulletRewriteOutput = z.infer<typeof BulletRewriteOutputSchema>;
 
 export type RewriteOptions = {
-  jobDescription?: string;
-  notes?: string;
+  jobDescription?: string | undefined;
+  notes?: string | undefined;
 };
 
 export async function rewriteBullets(
   bullets: string[],
   options: RewriteOptions = {},
 ): Promise<BulletRewriteOutput> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-3.1-flash-lite',
     generationConfig: {
       responseMimeType: 'application/json',
@@ -173,7 +184,7 @@ export async function analyzeResumeForChanges(
   resumeText: string,
   options: RewriteOptions = {},
 ): Promise<ResumeAnalysis> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-3.1-flash-lite',
     generationConfig: {
       responseMimeType: 'application/json',
@@ -257,7 +268,7 @@ function normalizeVector(vector: number[]): number[] {
 }
 
 export async function generateEmbedding(text: string): Promise<number[]> {
-  const model = genAI.getGenerativeModel({ model: 'gemini-embedding-001' });
+  const model = getGenAI().getGenerativeModel({ model: 'gemini-embedding-001' });
 
   // Truncate text to stay within safe token limits
   const truncated = text.slice(0, 8000);
@@ -278,14 +289,14 @@ export async function generateEmbedding(text: string): Promise<number[]> {
 
 // User-provided facts that eliminate placeholder generation
 export type ResumeContext = {
-  yearsOfExperience?: string;
-  currentJobTitle?:   string;
-  companies?:         string;
-  metrics?:           string;
-  skills?:            string;
-  education?:         string;
-  targetRole?:        string;
-  careerGapReason?:   string;
+  yearsOfExperience?: string | undefined;
+  currentJobTitle?:   string | undefined;
+  companies?:         string | undefined;
+  metrics?:           string | undefined;
+  skills?:            string | undefined;
+  education?:         string | undefined;
+  targetRole?:        string | undefined;
+  careerGapReason?:   string | undefined;
 };
 
 function buildContextBlock(context?: ResumeContext): string {
@@ -325,7 +336,7 @@ export async function generateResumeFixes(
   analysis:   ResumeAnalysis,
   context?:   ResumeContext,
 ): Promise<ResumeFixResult> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-3.1-flash-lite',
     generationConfig: {
       responseMimeType: 'application/json',
@@ -424,7 +435,7 @@ export async function generateUserGuidedFixes(
   guidedInputs: GuidedInput[],
   context?:     ResumeContext,
 ): Promise<GuidedFixResult> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-3.1-flash-lite',
     generationConfig: {
       responseMimeType: 'application/json',
@@ -616,7 +627,7 @@ export async function generateInterviewQuestions(
   parsedJson: Record<string, unknown>,
   options: { difficulty?: string; type?: string; count?: number; jobDescription?: string } = {}
 ): Promise<GenerateQuestionsOutput> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-2.0-flash',
     generationConfig: {
       responseMimeType: 'application/json',
@@ -787,7 +798,7 @@ export async function evaluateInterviewAnswers(
   questions: InterviewQuestion[],
   payload: SessionPayload
 ): Promise<InterviewReport> {
-  const model = genAI.getGenerativeModel({
+  const model = getGenAI().getGenerativeModel({
     model: 'gemini-1.5-pro',
     generationConfig: {
       responseMimeType: 'application/json',

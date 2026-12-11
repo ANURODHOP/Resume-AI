@@ -36,8 +36,25 @@ import { requireInternalAuth } from '../middleware/internalAuth.js';
 import { resumeProcessingLimit } from '../middleware/rateLimit.js';
 import { logger } from '../lib/logger.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
+import {
+  deleteLocalUpload,
+  isLocalMode,
+  readLocalDb,
+  readLocalUpload,
+  writeLocalDb,
+  type LocalAnalysisRecord,
+  type LocalResumeRecord,
+} from '../lib/localStore.js';
 import { callParserService, triggerProcessResume } from '../services/parserClient.js';
-import { generateEmbedding, rewriteBullets, analyzeResumeForChanges, generateResumeFixes, generateUserGuidedFixes, type GuidedInput } from '../services/gemini.js';
+import {
+  analyzeResumeWithML,
+  embedTextWithML,
+  matchJobsWithML,
+  MlServiceError,
+  parseResumeBufferWithML,
+} from '../services/mlClient.js';
+import { rewriteBullets, analyzeResumeForChanges, generateResumeFixes, generateUserGuidedFixes, type GuidedInput } from '../services/gemini.js';
+import { v4 as uuidv4 } from 'uuid';
 import {
   uploadFileToStorage,
   deleteFileFromStorage,
@@ -45,7 +62,7 @@ import {
 import { config } from '../config.js';
 import { convertDocxToPdf, applyFixesToPdf } from '../services/documentConverter.js';
 
-export const resumesRouter = Router();
+export const resumesRouter: Router = Router();
 
 // ─── Multer Configuration ─────────────────────────────────────────────────────
 // Memory storage keeps files in Buffer — no tmp disk writes needed for
@@ -83,6 +100,15 @@ const upload = multer({
 // date descending (most recent first).
 
 resumesRouter.get('/', requireAuth, async (req: Request, res: Response) => {
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const resumes = db.resumes
+      .filter(r => r.user_id === req.userId)
+      .sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+    res.json({ success: true, data: { resumes } });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   const { data: resumes, error } = await supabase
@@ -128,6 +154,81 @@ resumesRouter.post(
         success: false,
         error: { code: 'NO_FILES', message: 'At least one file is required.' },
       });
+      return;
+    }
+
+    if (isLocalMode()) {
+      const db = readLocalDb();
+      const userResumes = db.resumes.filter(r => r.user_id === req.userId);
+      if (userResumes.length + files.length > MAX_RESUMES_PER_USER) {
+        res.status(400).json({
+          success: false,
+          error: {
+            code: 'RESUME_LIMIT_EXCEEDED',
+            message: `You can upload a maximum of ${MAX_RESUMES_PER_USER} resumes. You currently have ${userResumes.length}.`,
+          },
+        });
+        return;
+      }
+
+      const hasPrimary = userResumes.some(r => r.is_primary);
+      let firstUpload = true;
+      const createdResumes: LocalResumeRecord[] = [];
+
+      for (const file of files) {
+        try {
+          const { storagePath, fileName, fileSizeBytes } = await uploadFileToStorage(
+            file.buffer,
+            file.originalname,
+            file.mimetype,
+            req.userId,
+            file.size,
+          );
+          const id = uuidv4();
+          const now = new Date().toISOString();
+          const shouldBePrimary = !hasPrimary && firstUpload;
+          firstUpload = false;
+
+          let parsedJson: Record<string, unknown> | null = null;
+          let status: LocalResumeRecord['status'] = 'ready';
+          let errMsg: string | null = null;
+          try {
+            parsedJson = await parseResumeBufferWithML(file.buffer, fileName, file.mimetype);
+          } catch (parseErr) {
+            status = 'error';
+            errMsg = parseErr instanceof Error ? parseErr.message : 'Failed to parse document';
+          }
+
+          const record: LocalResumeRecord = {
+            id,
+            user_id: req.userId,
+            storage_path: storagePath,
+            file_name: fileName,
+            file_url: `/api/v1/resumes/${id}/file`,
+            file_size_bytes: fileSizeBytes,
+            status,
+            is_primary: shouldBePrimary,
+            parsed_json: parsedJson,
+            error_message: errMsg,
+            created_at: now,
+            updated_at: now,
+          };
+          db.resumes.unshift(record);
+          createdResumes.push(record);
+        } catch (err) {
+          logger.error({ err, fileName: file.originalname }, 'Local file upload failed');
+        }
+      }
+
+      writeLocalDb(db);
+      if (createdResumes.length === 0) {
+        res.status(500).json({
+          success: false,
+          error: { code: 'ALL_UPLOADS_FAILED', message: 'All file uploads failed. Please try again.' },
+        });
+        return;
+      }
+      res.status(201).json({ success: true, data: { resumes: createdResumes } });
       return;
     }
 
@@ -275,6 +376,27 @@ resumesRouter.delete('/bulk', requireAuth, async (req: Request, res: Response) =
   }
 
   const { ids } = parsed.data;
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const targets = db.resumes.filter(r => r.user_id === req.userId && ids.includes(r.id));
+    if (targets.length === 0) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'No matching resumes found' } });
+      return;
+    }
+    const deletedPrimary = targets.some(r => r.is_primary);
+    for (const r of targets) deleteLocalUpload(r.storage_path);
+    const ownedIds = targets.map(r => r.id);
+    db.resumes = db.resumes.filter(r => !ownedIds.includes(r.id));
+    if (deletedPrimary) {
+      const nextPrimary = db.resumes.find(r => r.user_id === req.userId && r.status === 'ready');
+      if (nextPrimary) nextPrimary.is_primary = true;
+    }
+    writeLocalDb(db);
+    res.json({ success: true, data: { deletedIds: ownedIds } });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   // ── Fetch the target rows to verify ownership and get storage paths ───
@@ -371,6 +493,21 @@ resumesRouter.patch('/:id/set-active', requireAuth, async (req: Request, res: Re
   const resumeId = req.params['id'];
   if (!resumeId) {
     res.status(400).json({ success: false, error: { code: 'MISSING_ID' } });
+    return;
+  }
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const target = db.resumes.find(r => r.id === resumeId && r.user_id === req.userId);
+    if (!target) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Resume not found' } });
+      return;
+    }
+    for (const r of db.resumes) {
+      if (r.user_id === req.userId) r.is_primary = r.id === resumeId;
+    }
+    writeLocalDb(db);
+    res.json({ success: true, data: { resume: target } });
     return;
   }
 
@@ -555,7 +692,7 @@ resumesRouter.post(
           ),
         ].join('\n');
 
-        const embeddingValues = await generateEmbedding(textToEmbed);
+        const embeddingValues = await embedTextWithML(textToEmbed, 768);
         const pgvectorLiteral = `[${embeddingValues.join(',')}]`;
 
         const { error: embeddingUpdateError } = await supabase
@@ -647,6 +784,39 @@ resumesRouter.get('/:id/matches', requireAuth, async (req: Request, res: Respons
   }
 
   const mode = (req.query['mode'] as string) === 'local' ? 'local' : 'worldwide';
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const resume = db.resumes.find(r => r.id === resumeId && r.user_id === req.userId);
+    if (!resume || !resume.parsed_json) {
+      res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Resume not found or not ready' } });
+      return;
+    }
+    const jobs = db.jobs.filter(j => j.is_active).slice(0, 20);
+    if (jobs.length === 0) {
+      res.json({ success: true, data: { matches: [] } });
+      return;
+    }
+    try {
+      const mlScored = await matchJobsWithML({
+        parsed_resume: resume.parsed_json,
+        jobs: jobs.map(j => ({ id: j.id, job_id: j.id, title: j.title, company: j.company, description: j.description })),
+      });
+      const jobMap = new Map(jobs.map(j => [j.id, j]));
+      const matches = mlScored.map((m, idx) => ({
+        id: `${resumeId}-${String(m['job_id'])}`,
+        similarity_score: Number(m['overall_score'] ?? 0) / 100,
+        rank: idx + 1,
+        ml_details: m,
+        job: jobMap.get(String(m['job_id'])) ?? null,
+      }));
+      res.json({ success: true, data: { matches } });
+    } catch {
+      res.json({ success: true, data: { matches: [] } });
+    }
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   const { data: resume } = await supabase
@@ -1964,7 +2134,7 @@ async function processResumePipeline(
       ...parsed.experience.map(e => `${e.title} at ${e.company}: ${e.bullets.join('. ')}`),
     ].join('\n');
 
-    const embeddingValues = await generateEmbedding(textToEmbed);
+    const embeddingValues = await embedTextWithML(textToEmbed, 768);
     logger.info({ resumeId, dim: embeddingValues.length }, 'Stage 2 complete: embedding generated');
 
     const pgvectorLiteral = `[${embeddingValues.join(',')}]`;
@@ -1998,3 +2168,274 @@ async function processResumePipeline(
     });
   }
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+// NEW: POST /api/v1/resumes/parse  — Direct file parse via ML Service
+// ══════════════════════════════════════════════════════════════════════════════
+resumesRouter.post(
+  '/parse',
+  requireAuth,
+  upload.single('file'),
+  async (req: Request, res: Response) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({
+        success: false,
+        error: { code: 'NO_FILE', message: 'A PDF or DOCX file is required.' },
+      });
+      return;
+    }
+    try {
+      const parsed = await parseResumeBufferWithML(file.buffer, file.originalname, file.mimetype);
+      res.json({ success: true, data: { parsed } });
+    } catch (err) {
+      if (err instanceof MlServiceError) {
+        res.status(err.statusCode).json({
+          success: false,
+          error: { code: err.code, message: err.message },
+        });
+        return;
+      }
+      res.status(500).json({
+        success: false,
+        error: { code: 'PARSE_ERROR', message: 'Failed to parse resume file.' },
+      });
+    }
+  },
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// NEW: POST /api/v1/resumes/analyze  — Trained ML Resume-Job Compatibility Engine
+// ══════════════════════════════════════════════════════════════════════════════
+const AnalyzeResumeSchema = z.object({
+  resumeId: z.string().uuid().optional(),
+  resumeText: z.string().min(30).optional(),
+  jobId: z.string().uuid().optional(),
+  jobTitle: z.string().max(200).optional(),
+  jobDescription: z.string().min(20).max(20000),
+});
+
+resumesRouter.post(
+  '/analyze',
+  requireAuth,
+  upload.single('file'),
+  async (req: Request, res: Response) => {
+    const bodyRaw = req.body as Record<string, unknown>;
+    const bodyParsed = AnalyzeResumeSchema.safeParse({
+      resumeId: bodyRaw['resumeId'] || undefined,
+      resumeText: bodyRaw['resumeText'] || undefined,
+      jobId: bodyRaw['jobId'] || undefined,
+      jobTitle: bodyRaw['jobTitle'] || undefined,
+      jobDescription: bodyRaw['jobDescription'],
+    });
+
+    if (!bodyParsed.success) {
+      res.status(400).json({
+        success: false,
+        error: { code: 'INVALID_BODY', message: 'Provide a valid jobDescription (min 20 chars) and resume source.', details: bodyParsed.error.flatten() },
+      });
+      return;
+    }
+
+    const { resumeId, resumeText, jobId, jobTitle, jobDescription } = bodyParsed.data;
+    const uploadedFile = req.file;
+
+    let resolvedResumeId = resumeId ?? '';
+    let parsedResumeJson: Record<string, unknown> | undefined;
+    let resolvedResumeText = resumeText;
+
+    try {
+      if (uploadedFile) {
+        parsedResumeJson = await parseResumeBufferWithML(
+          uploadedFile.buffer,
+          uploadedFile.originalname,
+          uploadedFile.mimetype,
+        );
+      } else if (resumeId) {
+        if (isLocalMode()) {
+          const db = readLocalDb();
+          const row = db.resumes.find(r => r.id === resumeId && r.user_id === req.userId);
+          if (!row) {
+            res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Resume not found' } });
+            return;
+          }
+          if (!row.parsed_json) {
+            res.status(400).json({ success: false, error: { code: 'NOT_READY', message: 'Resume has not finished parsing.' } });
+            return;
+          }
+          parsedResumeJson = row.parsed_json;
+        } else {
+          const supabase = getSupabaseAdmin();
+          const { data: row } = await supabase
+            .from('resumes')
+            .select('id, parsed_json')
+            .eq('id', resumeId)
+            .eq('user_id', req.userId)
+            .maybeSingle();
+          if (!row) {
+            res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Resume not found' } });
+            return;
+          }
+          if (!row['parsed_json']) {
+            res.status(400).json({ success: false, error: { code: 'NOT_READY', message: 'Resume has not finished parsing.' } });
+            return;
+          }
+          parsedResumeJson = row['parsed_json'] as Record<string, unknown>;
+        }
+      } else if (!resolvedResumeText) {
+        res.status(400).json({
+          success: false,
+          error: { code: 'MISSING_RESUME', message: 'Provide resumeId, resumeText, or an uploaded file.' },
+        });
+        return;
+      }
+
+      const mlResult = await analyzeResumeWithML({
+        parsed_resume: parsedResumeJson,
+        resume_text: resolvedResumeText,
+        job_title: jobTitle ?? 'Target Role',
+        job_description: jobDescription,
+      });
+
+      const modelInfo = (mlResult['model_info'] as Record<string, unknown> | undefined) ?? {};
+      const modelVersion = String(modelInfo['model_version'] ?? 'unknown');
+      const analysisId = uuidv4();
+      const now = new Date().toISOString();
+
+      const recordToSave: LocalAnalysisRecord = {
+        id: analysisId,
+        user_id: req.userId,
+        resume_id: resolvedResumeId || uuidv4(),
+        job_id: jobId ?? null,
+        job_title: jobTitle ?? 'Target Role',
+        job_description: jobDescription.slice(0, 10000),
+        overall_score: Number(mlResult['overall_job_match'] ?? 0),
+        ats_score: Number(mlResult['ats_compatibility'] ?? 0),
+        skill_match_score: Number(mlResult['skill_match'] ?? 0),
+        experience_match_score: Number(mlResult['experience_match'] ?? 0),
+        project_relevance_score: Number(mlResult['project_relevance'] ?? 0),
+        education_match_score: Number(mlResult['education_match'] ?? 0),
+        semantic_similarity: Number(mlResult['semantic_similarity'] ?? 0),
+        matching_skills: (mlResult['matching_skills'] as string[]) ?? [],
+        missing_skills: (mlResult['missing_skills'] as string[]) ?? [],
+        partial_skills: (mlResult['partial_skills'] as string[]) ?? [],
+        feature_vector: (mlResult['feature_vector'] as Record<string, unknown>) ?? {},
+        explanation: {
+          feature_contributions: mlResult['feature_contributions'] ?? [],
+          preferred_matching_skills: mlResult['preferred_matching_skills'] ?? [],
+          preferred_missing_skills: mlResult['preferred_missing_skills'] ?? [],
+          job_requirements: mlResult['job_requirements'] ?? {},
+          parsed_resume: mlResult['parsed_resume'] ?? {},
+          model_info: modelInfo,
+          disclaimer: mlResult['disclaimer'],
+        },
+        ats_details: (mlResult['ats_report'] as Record<string, unknown>) ?? {},
+        recommendations: (mlResult['recommendations'] as string[]) ?? [],
+        model_version: modelVersion,
+        created_at: now,
+      };
+
+      // Persist when linked to a stored resume
+      if (isLocalMode()) {
+        if (resolvedResumeId) {
+          const db = readLocalDb();
+          db.analyses.unshift(recordToSave);
+          writeLocalDb(db);
+        }
+      } else if (resolvedResumeId) {
+        const supabase = getSupabaseAdmin();
+        const { error: insertErr } = await supabase.from('resume_analyses').insert({
+          id: analysisId,
+          user_id: req.userId,
+          resume_id: resolvedResumeId,
+          job_id: jobId ?? null,
+          job_title: recordToSave.job_title,
+          job_description: recordToSave.job_description,
+          overall_score: recordToSave.overall_score,
+          ats_score: recordToSave.ats_score,
+          skill_match_score: recordToSave.skill_match_score,
+          experience_match_score: recordToSave.experience_match_score,
+          project_relevance_score: recordToSave.project_relevance_score,
+          education_match_score: recordToSave.education_match_score,
+          semantic_similarity: recordToSave.semantic_similarity,
+          matching_skills: recordToSave.matching_skills,
+          missing_skills: recordToSave.missing_skills,
+          partial_skills: recordToSave.partial_skills,
+          feature_vector: recordToSave.feature_vector,
+          explanation: recordToSave.explanation,
+          ats_details: recordToSave.ats_details,
+          recommendations: recordToSave.recommendations,
+          model_version: recordToSave.model_version,
+        });
+        if (insertErr) {
+          logger.warn({ insertErr, analysisId }, 'Failed to persist resume_analyses row (non-fatal)');
+        }
+      }
+
+      res.json({
+        success: true,
+        data: {
+          analysisId,
+          ...mlResult,
+        },
+      });
+    } catch (err) {
+      if (err instanceof MlServiceError) {
+        res.status(err.statusCode).json({
+          success: false,
+          error: { code: err.code, message: err.message },
+        });
+        return;
+      }
+      logger.error({ err }, 'Resume ML analysis failed');
+      res.status(503).json({
+        success: false,
+        error: { code: 'ML_SERVICE_UNAVAILABLE', message: 'ML analysis service failed or unavailable.' },
+      });
+    }
+  },
+);
+
+// ══════════════════════════════════════════════════════════════════════════════
+// NEW: GET /api/v1/resumes/:id/file — Preview / download uploaded resume
+// ══════════════════════════════════════════════════════════════════════════════
+resumesRouter.get('/:id/file', requireAuth, async (req: Request, res: Response) => {
+  const resumeId = req.params['id'];
+  if (!resumeId) { res.status(400).json({ success: false, error: { code: 'MISSING_ID' } }); return; }
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const row = db.resumes.find(r => r.id === resumeId && r.user_id === req.userId);
+    if (!row) { res.status(404).json({ success: false, error: { code: 'NOT_FOUND' } }); return; }
+    const buf = readLocalUpload(row.storage_path);
+    if (!buf) { res.status(404).json({ success: false, error: { code: 'FILE_MISSING' } }); return; }
+    const isDocx = row.file_name.toLowerCase().endsWith('.docx');
+    res.setHeader(
+      'Content-Type',
+      isDocx
+        ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+        : 'application/pdf',
+    );
+    res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(row.file_name)}"`);
+    res.send(buf);
+    return;
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: row } = await supabase
+    .from('resumes')
+    .select('storage_path')
+    .eq('id', resumeId)
+    .eq('user_id', req.userId)
+    .maybeSingle();
+
+  if (!row) { res.status(404).json({ success: false, error: { code: 'NOT_FOUND' } }); return; }
+  const { data: signed } = await supabase.storage
+    .from('resumes')
+    .createSignedUrl(row['storage_path'] as string, 120);
+  if (!signed?.signedUrl) {
+    res.status(404).json({ success: false, error: { code: 'FILE_MISSING' } });
+    return;
+  }
+  res.redirect(signed.signedUrl);
+});

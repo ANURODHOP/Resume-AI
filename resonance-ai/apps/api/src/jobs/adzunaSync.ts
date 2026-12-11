@@ -22,7 +22,7 @@ import cron from 'node-cron';
 import { config } from '../config.js';
 import { logger } from '../lib/logger.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
-import { generateEmbedding } from '../services/gemini.js';
+import { embedTextWithML } from '../services/mlClient.js';
 
 // ─── Adzuna API Types ──────────────────────────────────────────────────────────
 
@@ -248,7 +248,7 @@ export async function runAdzunaSync(): Promise<void> {
           normalised.description,
         ].join('\n');
 
-        const embedding = await generateEmbedding(textToEmbed);
+        const embedding = await embedTextWithML(textToEmbed, 768);
         // pgvector requires the literal array format: '[0.1,0.2,...]'
         const pgvectorLiteral = `[${embedding.join(',')}]`;
 

@@ -21,9 +21,10 @@ import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import { requireAuth } from '../middleware/auth.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
+import { isLocalMode, readLocalDb, writeLocalDb } from '../lib/localStore.js';
 import { logger } from '../lib/logger.js';
 
-export const userRouter = Router();
+export const userRouter: Router = Router();
 
 // ─── Zod schema ───────────────────────────────────────────────────────────────
 const OnboardSchema = z.object({
@@ -51,6 +52,25 @@ userRouter.post('/onboard', requireAuth, async (req: Request, res: Response) => 
   }
 
   const { fullName, country } = parsed.data;
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const existing = db.profiles[req.userId];
+    db.profiles[req.userId] = {
+      id: req.userId,
+      email: req.userEmail,
+      full_name: fullName,
+      country,
+      onboarded_at: now,
+      created_at: existing?.created_at ?? now,
+      updated_at: now,
+    };
+    writeLocalDb(db);
+    res.status(200).json({ success: true });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   // ── Step 1: Upsert base profile row ───────────────────────────────────────
@@ -108,6 +128,25 @@ userRouter.post('/onboard', requireAuth, async (req: Request, res: Response) => 
 // resume, we treat them as onboarded and stamp onboarded_at = NOW() so the
 // middleware never loops again.
 userRouter.get('/profile', requireAuth, async (req: Request, res: Response) => {
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    if (!db.profiles[req.userId]) {
+      db.profiles[req.userId] = {
+        id: req.userId,
+        full_name: 'Demo Candidate',
+        email: req.userEmail,
+        country: 'US',
+        onboarded_at: now,
+        created_at: now,
+        updated_at: now,
+      };
+      writeLocalDb(db);
+    }
+    res.json({ success: true, data: { profile: db.profiles[req.userId] } });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   // ── Fetch profile (graceful fallback if migration 008 not yet applied) ────
@@ -182,6 +221,27 @@ userRouter.patch('/profile', requireAuth, async (req: Request, res: Response) =>
   const updates: Record<string, string> = {};
   if (parsed.data.fullName) updates['full_name'] = parsed.data.fullName;
   if (parsed.data.country) updates['country'] = parsed.data.country;
+
+  if (isLocalMode()) {
+    const db = readLocalDb();
+    const now = new Date().toISOString();
+    const cur = db.profiles[req.userId] ?? {
+      id: req.userId,
+      full_name: null,
+      email: req.userEmail,
+      country: null,
+      onboarded_at: now,
+      created_at: now,
+      updated_at: now,
+    };
+    if (parsed.data.fullName) cur.full_name = parsed.data.fullName;
+    if (parsed.data.country) cur.country = parsed.data.country;
+    cur.updated_at = now;
+    db.profiles[req.userId] = cur;
+    writeLocalDb(db);
+    res.json({ success: true, data: { profile: cur } });
+    return;
+  }
 
   const supabase = getSupabaseAdmin();
   const { data: profile, error } = await supabase

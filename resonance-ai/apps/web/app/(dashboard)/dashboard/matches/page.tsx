@@ -1,532 +1,517 @@
-import { createClient } from '@/lib/supabase/server';
-import { ScoreGauge } from '@/components/ui/ScoreGauge';
-import { ResumeSelectClient } from './ResumeSelectClient';
-import { DeleteResumeButton } from './DeleteResumeButton';
-import type { Metadata } from 'next';
+'use client';
 
-export const metadata: Metadata = { title: 'Job Matches' };
+import { useCallback, useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import {
+  analyzeResumeWithML,
+  listDiscoveredJobs,
+  listResumes,
+  matchJobsWithML,
+  syncPublicJobsNow,
+  toggleSaveJob,
+  type DiscoveredJob,
+  type JobMLScore,
+  type ResumeAsset,
+} from '@/lib/api';
+import {
+  Bookmark,
+  Briefcase,
+  Building2,
+  ExternalLink,
+  Loader2,
+  MapPin,
+  RefreshCw,
+  Search,
+  Sparkles,
+  X,
+} from 'lucide-react';
 
-type WwFilter = 'remote' | 'visa' | 'all';
+export default function JobDiscoveryPage() {
+  const router = useRouter();
+  const [jobs, setJobs] = useState<DiscoveredJob[]>([]);
+  const [resumes, setResumes] = useState<ResumeAsset[]>([]);
+  const [selectedResumeId, setSelectedResumeId] = useState<string>('');
+  const [savedIds, setSavedIds] = useState<Set<string>>(new Set());
+  const [scoresByJob, setScoresByJob] = useState<Record<string, JobMLScore>>({});
+  const [sources, setSources] = useState<string[]>([]);
+  const [lastUpdated, setLastUpdated] = useState<string | null>(null);
 
-type JobMatch = {
-  id: string;
-  similarity_score: number;
-  rank: number;
-  job: {
-    id: string;
-    title: string;
-    company: string;
-    location: string;
-    location_type: 'remote' | 'onsite' | 'hybrid';
-    country: string | null;
-    visa_sponsorship: boolean;
-    salary_min: number | null;
-    salary_max: number | null;
-    salary_currency: string;
-    apply_url: string | null;
-  };
-};
+  const [q, setQ] = useState('');
+  const [locationFilter, setLocationFilter] = useState('');
+  const [locationType, setLocationType] = useState('');
+  const [experienceLevel, setExperienceLevel] = useState('');
+  const [skillFilter, setSkillFilter] = useState('');
 
-type Resume = {
-  id: string;
-  file_name: string;
-  created_at: string;
-  storage_path: string;
-  is_primary: boolean;
-  status: string;
-};
+  const [loading, setLoading] = useState(true);
+  const [isScoring, setIsScoring] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [analyzingJobId, setAnalyzingJobId] = useState<string | null>(null);
+  const [activeJobDetail, setActiveJobDetail] = useState<DiscoveredJob | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-const WW_FILTER_OPTIONS: { value: WwFilter; label: string; desc: string }[] = [
-  { value: 'remote',  label: '🌍 Remote Only',         desc: 'Fully remote jobs — apply from anywhere' },
-  { value: 'visa',    label: '✈️ + Visa / Relocation', desc: 'Remote jobs plus those offering visa sponsorship or relocation support' },
-  { value: 'all',     label: '🌐 All Jobs',            desc: 'Every worldwide listing including country-restricted onsite roles' },
-];
+  const loadJobsAndResumes = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [jobRes, resRes] = await Promise.all([
+        listDiscoveredJobs({
+          q: q.trim() || undefined,
+          location: locationFilter.trim() || undefined,
+          locationType: locationType || undefined,
+          experienceLevel: experienceLevel || undefined,
+          skill: skillFilter.trim() || undefined,
+          limit: 40,
+        }),
+        listResumes(),
+      ]);
 
-function formatSalary(min: number | null, max: number | null, currency: string): string {
-  if (!min && !max) return 'Salary not listed';
-  const fmt = (n: number) =>
-    n >= 1000 ? `${currency}${(n / 1000).toFixed(0)}k` : `${currency}${n}`;
-  if (min && max) return `${fmt(min)} – ${fmt(max)}`;
-  if (min) return `From ${fmt(min)}`;
-  return `Up to ${fmt(max!)}`;
-}
+      setJobs(jobRes.jobs);
+      setSavedIds(new Set(jobRes.savedJobIds));
+      setSources(jobRes.sources);
+      setLastUpdated(jobRes.lastUpdated);
 
-function EmptyState({
-  worldwide,
-  wwFilter,
-  userCountry,
-  worldwideHref,
-  upgradeFilterHref,
-}: {
-  worldwide: boolean;
-  wwFilter: WwFilter;
-  userCountry: string | null;
-  worldwideHref: string;
-  upgradeFilterHref: string;
-}) {
-  const noCountrySet = !worldwide && !userCountry;
-
-  let title: string;
-  let message: string;
-  let primaryHref: string;
-  let primaryLabel: string;
-  let secondaryHref: string | null = null;
-  let secondaryLabel: string | null = null;
-
-  if (noCountrySet) {
-    title = 'Country not set';
-    message = 'Set your country in Settings to filter local jobs. Worldwide mode shows all available matches.';
-    primaryHref = '/dashboard/settings';
-    primaryLabel = 'Go to Settings';
-    secondaryHref = worldwideHref;
-    secondaryLabel = 'View Worldwide';
-  } else if (!worldwide) {
-    title = 'No local jobs available';
-    message = 'No job listings found in your country yet. Try Worldwide mode or check back after the next sync.';
-    primaryHref = worldwideHref;
-    primaryLabel = 'View Worldwide Matches';
-  } else if (wwFilter === 'remote') {
-    title = 'No remote jobs found';
-    message = 'No fully remote jobs matched your resume right now. Try including visa/relocation jobs or view all worldwide listings.';
-    primaryHref = upgradeFilterHref;
-    primaryLabel = 'Include Visa & Relocation Jobs';
-  } else if (wwFilter === 'visa') {
-    title = 'No remote or visa jobs found';
-    message = 'No remote or visa-sponsorship jobs matched your resume. Try viewing all worldwide jobs.';
-    primaryHref = upgradeFilterHref;
-    primaryLabel = 'View All Worldwide Jobs';
-  } else {
-    title = 'No matches yet';
-    message = 'Upload your resume to see AI-powered job matches tailored to your experience.';
-    primaryHref = '/dashboard/upload';
-    primaryLabel = 'Upload Resume';
-  }
-
-  return (
-    <div style={{ textAlign: 'center', padding: 'var(--space-20) var(--space-6)' }}>
-      <div style={{
-        width: '80px',
-        height: '80px',
-        borderRadius: 'var(--radius-xl)',
-        background: noCountrySet ? 'rgba(139,92,246,0.12)' : 'var(--color-accent-subtle)',
-        border: `1px solid ${noCountrySet ? 'rgba(139,92,246,0.3)' : 'var(--color-border)'}`,
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        margin: '0 auto var(--space-6)',
-        color: 'var(--color-accent-electric)',
-      }}>
-        {noCountrySet ? (
-          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="12" cy="12" r="10" />
-            <line x1="12" y1="8" x2="12" y2="12" />
-            <line x1="12" y1="16" x2="12.01" y2="16" />
-          </svg>
-        ) : (
-          <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="8" />
-            <line x1="21" y1="21" x2="16.65" y2="16.65" />
-          </svg>
-        )}
-      </div>
-      <h3 style={{ marginBottom: 'var(--space-3)' }}>{title}</h3>
-      <p style={{ maxWidth: '400px', margin: '0 auto var(--space-6)', color: 'var(--color-text-muted)' }}>{message}</p>
-      <div style={{ display: 'flex', gap: 'var(--space-3)', justifyContent: 'center', flexWrap: 'wrap' }}>
-        <a href={primaryHref} className="btn btn-primary">{primaryLabel}</a>
-        {secondaryHref && secondaryLabel && (
-          <a href={secondaryHref} className="btn btn-ghost">{secondaryLabel}</a>
-        )}
-      </div>
-    </div>
-  );
-}
-
-export default async function MatchesPage({
-  searchParams,
-}: {
-  searchParams: Promise<{ resumeId?: string; sort?: string; worldwide?: string; wwFilter?: string }>;
-}) {
-  const params = await searchParams;
-  const supabase = await createClient();
-
-  const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return null;
-
-  const { data: profile } = await supabase
-    .from('profiles')
-    .select('country')
-    .eq('id', user.id)
-    .single();
-
-  const userCountry = (profile?.country as string | null | undefined) ?? null;
-
-  const { data: resumes } = await supabase
-    .from('resumes')
-    .select('id, file_name, created_at, storage_path, is_primary, status')
-    .eq('user_id', user.id)
-    .order('created_at', { ascending: false })
-    .returns<Resume[]>();
-
-  const selectedResumeId =
-    params.resumeId ??
-    resumes?.find((r) => r.is_primary)?.id ??
-    resumes?.[0]?.id ??
-    null;
-
-  const sortBy = params.sort ?? 'similarity';
-  const worldwide = params.worldwide === 'true';
-  const wwFilter: WwFilter =
-    params.wwFilter === 'visa' ? 'visa'
-    : params.wwFilter === 'all' ? 'all'
-    : 'remote'; // default
-
-  const selectedResume = resumes?.find((r) => r.id === selectedResumeId) ?? null;
-  const isProcessing =
-    selectedResume != null &&
-    ['pending', 'parsing', 'embedding'].includes(selectedResume.status);
-
-  let rawMatches: JobMatch[] | null = null;
-  let matchesError: string | null = null;
-
-  if (selectedResumeId && !isProcessing) {
-    const { data, error } = await supabase
-      .from('matches')
-      .select(
-        'id, similarity_score, rank, job:jobs(id, title, company, location, location_type, country, visa_sponsorship, salary_min, salary_max, salary_currency, apply_url)',
-      )
-      .eq('resume_id', selectedResumeId)
-      .order('similarity_score', { ascending: false })
-      .limit(50);
-
-    if (error) {
-      matchesError = error.message;
-    } else {
-      rawMatches = data as unknown as JobMatch[];
-    }
-  }
-
-  // Server-side JS filter — runs on the Next.js server, not in the browser
-  const matches = rawMatches
-    ?.filter((m) => m.job != null)
-    .filter((m) => {
-      if (!worldwide) {
-        // Local: strictly match user's country; exclude null-country jobs
-        if (!userCountry || !m.job.country) return false;
-        return m.job.country.toUpperCase() === userCountry.toUpperCase();
+      const readyResumes = resRes.resumes.filter((r) => r.status === 'ready');
+      setResumes(readyResumes);
+      const primary = readyResumes.find((r) => r.is_primary) ?? readyResumes[0];
+      if (primary) {
+        setSelectedResumeId((cur) => cur || primary.id);
       }
-      // Worldwide — tiered filter
-      if (wwFilter === 'remote') return m.job.location_type === 'remote';
-      if (wwFilter === 'visa')   return m.job.location_type === 'remote' || m.job.visa_sponsorship;
-      return true; // 'all'
-    }) ?? null;
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load job listings.');
+    } finally {
+      setLoading(false);
+    }
+  }, [q, locationFilter, locationType, experienceLevel, skillFilter]);
 
-  // URL builder — keeps all current params in sync across every link
-  const buildUrl = (overrides: Record<string, string>): string => {
-    const base: Record<string, string> = {
-      resumeId: selectedResumeId ?? '',
-      sort: sortBy,
-      worldwide: String(worldwide),
-      wwFilter,
-      ...overrides,
-    };
-    return `/dashboard/matches?${new URLSearchParams(base).toString()}`;
+  useEffect(() => {
+    void loadJobsAndResumes();
+  }, [loadJobsAndResumes]);
+
+  const handleScoreAll = async () => {
+    if (!selectedResumeId || jobs.length === 0) return;
+    setIsScoring(true);
+    setErrorMsg(null);
+    try {
+      const { matches } = await matchJobsWithML({
+        resumeId: selectedResumeId,
+        jobIds: jobs.slice(0, 30).map((j) => j.id),
+      });
+      const map: Record<string, JobMLScore> = {};
+      for (const m of matches) {
+        map[m.job_id] = m;
+      }
+      setScoresByJob(map);
+      // Re-order displayed jobs by ML compatibility score descending
+      setJobs((prev) =>
+        [...prev].sort(
+          (a, b) => (map[b.id]?.overall_score ?? -1) - (map[a.id]?.overall_score ?? -1),
+        ),
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'ML job matching failed.');
+    } finally {
+      setIsScoring(false);
+    }
   };
 
-  const worldwideHref = buildUrl({ worldwide: 'true', wwFilter: 'remote' });
-  const upgradeFilterHref =
-    wwFilter === 'remote' ? buildUrl({ wwFilter: 'visa' }) : buildUrl({ wwFilter: 'all' });
+  const handleSyncJobs = async () => {
+    setIsSyncing(true);
+    setErrorMsg(null);
+    try {
+      await syncPublicJobsNow();
+      await loadJobsAndResumes();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to sync jobs.');
+    } finally {
+      setIsSyncing(false);
+    }
+  };
 
-  const isPrimary = resumes?.find((r) => r.id === selectedResumeId)?.is_primary ?? false;
+  const handleToggleSave = async (jobId: string) => {
+    const currentlySaved = savedIds.has(jobId);
+    setSavedIds((prev) => {
+      const next = new Set(prev);
+      currentlySaved ? next.delete(jobId) : next.add(jobId);
+      return next;
+    });
+    try {
+      await toggleSaveJob(jobId, !currentlySaved);
+    } catch {
+      // Revert on failure
+      setSavedIds((prev) => {
+        const next = new Set(prev);
+        currentlySaved ? next.add(jobId) : next.delete(jobId);
+        return next;
+      });
+    }
+  };
+
+  const handleDeepAnalyzeJob = async (job: DiscoveredJob) => {
+    if (!selectedResumeId) {
+      router.push(`/dashboard/upload?jobId=${job.id}`);
+      return;
+    }
+    setAnalyzingJobId(job.id);
+    setErrorMsg(null);
+    try {
+      const res = await analyzeResumeWithML({
+        resumeId: selectedResumeId,
+        jobId: job.id,
+        jobTitle: job.title,
+        jobDescription: job.description,
+      });
+      router.push(`/dashboard/analysis/${res.analysisId}`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Analysis failed.');
+      setAnalyzingJobId(null);
+    }
+  };
 
   return (
-    <div className="animate-fade-in">
-      {/* ── Header ─────────────────────────────────────────────────── */}
-      <div style={{
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'space-between',
-        marginBottom: 'var(--space-4)',
-        flexWrap: 'wrap',
-        gap: 'var(--space-4)',
-      }}>
+    <div className="space-y-6">
+      {/* ── Header ───────────────────────────────────────────────────────── */}
+      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
         <div>
-          <h1 style={{ marginBottom: 'var(--space-2)' }}>Your Job Matches</h1>
-          <p style={{ margin: 0, color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)' }}>
-            AI-curated roles ranked by semantic similarity to your resume.
-            {isPrimary && (
-              <span style={{ marginLeft: '8px', color: 'var(--color-teal-soft)', fontWeight: 700, fontSize: '12px' }}>
-                ★ Active resume
-              </span>
-            )}
+          <h1 className="text-2xl font-bold tracking-tight text-[#0f172a]">
+            Job Discovery &amp; ML Matching
+          </h1>
+          <p className="mt-1 text-xs text-[#64748b]">
+            {sources.length > 0 ? `Sources: ${sources.join(', ')}` : 'Official job feeds'}
+            {lastUpdated ? ` · Last updated ${new Date(lastUpdated).toLocaleString()}` : ''}
           </p>
         </div>
 
-        {/* Controls row */}
-        <div style={{ display: 'flex', gap: 'var(--space-3)', flexWrap: 'wrap', alignItems: 'center' }}>
-          {resumes && resumes.length > 0 && (
-            <form method="GET">
-              <label htmlFor="resume-select" className="sr-only">Select resume</label>
-              <ResumeSelectClient resumes={resumes} selectedResumeId={selectedResumeId} />
-            </form>
-          )}
-
-          {selectedResumeId && resumes && (
-            <DeleteResumeButton
-              resumeId={selectedResumeId}
-              storagePath={resumes.find((r) => r.id === selectedResumeId)?.storage_path ?? ''}
-            />
-          )}
-
-          <a
-            href={buildUrl({ sort: sortBy === 'similarity' ? 'recent' : 'similarity' })}
-            className="btn btn-ghost btn-sm"
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            onClick={handleSyncJobs}
+            disabled={isSyncing}
+            className="btn btn-secondary btn-sm"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <line x1="8" y1="6" x2="21" y2="6" /><line x1="8" y1="12" x2="21" y2="12" /><line x1="8" y1="18" x2="21" y2="18" />
-              <line x1="3" y1="6" x2="3.01" y2="6" /><line x1="3" y1="12" x2="3.01" y2="12" /><line x1="3" y1="18" x2="3.01" y2="18" />
-            </svg>
-            {sortBy === 'similarity' ? 'Sort: Best Match' : 'Sort: Recent'}
-          </a>
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+            Refresh Listings
+          </button>
 
-          {/* Local / Worldwide pill toggle */}
-          <div style={{
-            display: 'inline-flex',
-            background: 'rgba(10,10,16,0.9)',
-            borderRadius: '9999px',
-            padding: '4px',
-            border: '1px solid var(--color-border)',
-            gap: '2px',
-          }}>
-            <a
-              href={buildUrl({ worldwide: 'false' })}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '6px',
-                padding: '7px 18px', borderRadius: '9999px',
-                fontSize: '13px', fontWeight: 500, textDecoration: 'none',
-                ...(!worldwide
-                  ? { background: 'var(--color-accent-electric)', color: '#fff', boxShadow: '0 2px 8px rgba(139,92,246,0.35)' }
-                  : { color: 'var(--color-text-muted)' }),
-              }}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" />
-              </svg>
-              Local Matches
-            </a>
-            <a
-              href={buildUrl({ worldwide: 'true' })}
-              style={{
-                display: 'inline-flex', alignItems: 'center', gap: '6px',
-                padding: '7px 18px', borderRadius: '9999px',
-                fontSize: '13px', fontWeight: 500, textDecoration: 'none',
-                ...(worldwide
-                  ? { background: 'var(--color-accent-electric)', color: '#fff', boxShadow: '0 2px 8px rgba(139,92,246,0.35)' }
-                  : { color: 'var(--color-text-muted)' }),
-              }}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10" /><line x1="2" y1="12" x2="22" y2="12" />
-                <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-              </svg>
-              Worldwide Matches
-            </a>
-          </div>
+          {resumes.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Select resume for ML scoring"
+                className="select w-48 max-w-full truncate py-1.5 text-xs"
+                value={selectedResumeId}
+                onChange={(e) => setSelectedResumeId(e.target.value)}
+              >
+                {resumes.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.file_name}
+                    {r.is_primary ? ' (Primary)' : ''}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={handleScoreAll}
+                disabled={isScoring || !selectedResumeId || jobs.length === 0}
+                className="btn btn-primary btn-sm"
+              >
+                {isScoring ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Scoring…
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Rank with ML Model
+                  </>
+                )}
+              </button>
+            </div>
+          ) : (
+            <Link href="/dashboard/upload" className="btn btn-primary btn-sm">
+              Upload Resume to Score Jobs
+            </Link>
+          )}
         </div>
       </div>
 
-      {/* ── Worldwide sub-filter bar ────────────────────────────────── */}
-      {worldwide && (
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: 'var(--space-2)',
-          marginBottom: 'var(--space-7)',
-          flexWrap: 'wrap',
-          padding: '10px 16px',
-          background: 'rgba(139,92,246,0.06)',
-          borderRadius: 'var(--radius-lg)',
-          border: '1px solid rgba(139,92,246,0.18)',
-        }}>
-          <span style={{ fontSize: '12px', color: 'var(--color-text-muted)', fontWeight: 600, marginRight: '4px', whiteSpace: 'nowrap' }}>
-            Show:
-          </span>
-          {WW_FILTER_OPTIONS.map((opt) => (
-            <a
-              key={opt.value}
-              href={buildUrl({ wwFilter: opt.value })}
-              title={opt.desc}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                padding: '5px 14px',
-                borderRadius: '9999px',
-                fontSize: '12px',
-                fontWeight: 500,
-                textDecoration: 'none',
-                transition: 'background 0.12s, color 0.12s',
-                ...(wwFilter === opt.value
-                  ? { background: 'var(--color-accent-electric)', color: '#fff', boxShadow: '0 2px 6px rgba(139,92,246,0.3)' }
-                  : { background: 'transparent', color: 'var(--color-text-muted)', border: '1px solid var(--color-border)' }),
-              }}
-            >
-              {opt.label}
-            </a>
-          ))}
-          {matches != null && (
-            <span style={{ marginLeft: 'auto', fontSize: '11px', color: 'var(--color-text-muted)', whiteSpace: 'nowrap' }}>
-              {matches.length} result{matches.length !== 1 ? 's' : ''}
-            </span>
-          )}
+      {errorMsg && (
+        <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]">
+          {errorMsg}
         </div>
       )}
 
-      {/* ── Content ────────────────────────────────────────────────── */}
-      {matchesError ? (
-        <div style={{ textAlign: 'center', padding: 'var(--space-20) var(--space-6)' }}>
-          <div style={{
-            width: '80px', height: '80px', borderRadius: 'var(--radius-xl)',
-            background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            margin: '0 auto var(--space-6)', color: '#ef4444',
-          }}>
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="10" /><line x1="12" y1="8" x2="12" y2="12" /><line x1="12" y1="16" x2="12.01" y2="16" />
-            </svg>
+      {/* ── Search & Filters Bar ─────────────────────────────────────────── */}
+      <div className="card p-4">
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="relative lg:col-span-2">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-[#94a3b8]" />
+            <input
+              type="text"
+              className="input pl-9"
+              style={{ paddingLeft: '2.25rem' }}
+              placeholder="Search title, company, or keywords…"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+            />
           </div>
-          <h3 style={{ marginBottom: 'var(--space-3)' }}>Failed to load matches</h3>
-          <p style={{ maxWidth: '400px', margin: '0 auto var(--space-3)', color: 'var(--color-text-muted)' }}>
-            There was a problem fetching your job matches. Make sure migrations 009 and 010 have been applied in the Supabase SQL editor.
-          </p>
-          <code style={{ fontSize: '11px', color: 'var(--color-text-muted)', fontFamily: 'monospace' }}>
-            {matchesError}
-          </code>
+          <input
+            type="text"
+            className="input"
+            placeholder="Location (e.g. Remote, US, DE)"
+            value={locationFilter}
+            onChange={(e) => setLocationFilter(e.target.value)}
+          />
+          <select
+            aria-label="Work type filter"
+            className="select"
+            value={locationType}
+            onChange={(e) => setLocationType(e.target.value)}
+          >
+            <option value="">All Work Models</option>
+            <option value="remote">Remote</option>
+            <option value="hybrid">Hybrid</option>
+            <option value="onsite">Onsite</option>
+          </select>
+          <select
+            aria-label="Experience level filter"
+            className="select"
+            value={experienceLevel}
+            onChange={(e) => setExperienceLevel(e.target.value)}
+          >
+            <option value="">All Experience Levels</option>
+            <option value="entry">Entry / Junior</option>
+            <option value="mid">Mid-Level</option>
+            <option value="senior">Senior</option>
+            <option value="lead">Lead / Principal</option>
+          </select>
         </div>
-      ) : isProcessing ? (
-        <div style={{ textAlign: 'center', padding: 'var(--space-20) var(--space-6)' }}>
-          <div style={{
-            width: '80px', height: '80px', borderRadius: 'var(--radius-xl)',
-            background: 'var(--color-accent-subtle)', border: '1px solid var(--color-border)',
-            display: 'flex', alignItems: 'center', justifyContent: 'center',
-            margin: '0 auto var(--space-6)', color: 'var(--color-accent-electric)',
-          }}>
-            <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" />
-            </svg>
-          </div>
-          <h3 style={{ marginBottom: 'var(--space-3)' }}>Analysing your resume&hellip;</h3>
-          <p style={{ maxWidth: '360px', margin: '0 auto', color: 'var(--color-text-muted)' }}>
-            Your resume is being {selectedResume?.status === 'embedding' ? 'embedded' : 'parsed'}.
-            Job matches will appear here once the pipeline completes.
-          </p>
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <input
+            type="text"
+            className="input max-w-xs"
+            placeholder="Filter by skill (e.g. Python, React, Docker)"
+            value={skillFilter}
+            onChange={(e) => setSkillFilter(e.target.value)}
+          />
+          <span className="ml-auto text-xs text-[#64748b]">
+            Showing <span className="font-mono font-semibold text-[#0f172a]">{jobs.length}</span> active roles
+          </span>
         </div>
-      ) : !matches || matches.length === 0 ? (
-        <EmptyState
-          worldwide={worldwide}
-          wwFilter={wwFilter}
-          userCountry={userCountry}
-          worldwideHref={worldwideHref}
-          upgradeFilterHref={upgradeFilterHref}
-        />
-      ) : (
-        <div style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))',
-          gap: 'var(--space-5)',
-        }}>
-          {matches.map((match, i) => (
-            <article
-              key={match.id}
-              className="glass-card animate-fade-in"
-              style={{
-                padding: 'var(--space-6)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 'var(--space-4)',
-                animationDelay: `${i * 60}ms`,
-              }}
-              aria-label={`${match.job.title} at ${match.job.company}`}
-            >
-              {/* Card header */}
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 'var(--space-4)' }}>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <h4 style={{ fontSize: 'var(--text-base)', marginBottom: 'var(--space-1)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {match.job.title}
-                  </h4>
-                  <p style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-accent-electric)', margin: 0 }}>
-                    {match.job.company}
-                  </p>
-                </div>
-                <ScoreGauge score={match.similarity_score} size={80} label="Match" />
-              </div>
+      </div>
 
-              {/* Badges */}
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-2)' }}>
-                {/* Location */}
-                <span className="badge badge-violet" style={{ maxWidth: '180px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ marginRight: '4px', flexShrink: 0 }} aria-hidden="true">
-                    <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" /><circle cx="12" cy="10" r="3" />
-                  </svg>
-                  {match.job.location}
-                </span>
-                {/* Work type */}
-                {match.job.location_type === 'remote' && (
-                  <span className="badge badge-teal">🌍 Remote</span>
-                )}
-                {match.job.location_type === 'hybrid' && (
-                  <span className="badge badge-violet">🏠 Hybrid</span>
-                )}
-                {match.job.location_type === 'onsite' && (
-                  <span className="badge badge-info">🏢 Onsite</span>
-                )}
-                {/* Visa / relocation flag */}
-                {match.job.visa_sponsorship && (
-                  <span className="badge" style={{
-                    background: 'rgba(234,179,8,0.12)',
-                    color: '#ca8a04',
-                    border: '1px solid rgba(234,179,8,0.3)',
-                  }}>
-                    ✈️ Visa Sponsorship
-                  </span>
-                )}
-              </div>
-
-              {/* Salary */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="var(--color-text-muted)" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <line x1="12" y1="1" x2="12" y2="23" /><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" />
-                </svg>
-                <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
-                  {formatSalary(match.job.salary_min, match.job.salary_max, match.job.salary_currency ?? 'USD')}
-                </span>
-              </div>
-
-              {/* CTA */}
-              {match.job.apply_url ? (
-                <a
-                  href={match.job.apply_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn btn-primary btn-sm"
-                  style={{ marginTop: 'auto', justifyContent: 'center' }}
-                >
-                  View &amp; Apply
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                    <polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" />
-                  </svg>
-                </a>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  style={{ marginTop: 'auto' }}
-                  disabled
-                >
-                  Link unavailable
-                </button>
-              )}
-            </article>
+      {/* ── Jobs Grid ────────────────────────────────────────────────────── */}
+      {loading ? (
+        <div className="grid gap-4 md:grid-cols-2">
+          {[1, 2, 3, 4].map((i) => (
+            <div key={i} className="h-52 animate-pulse rounded-xl bg-[#e2e8f0]" />
           ))}
+        </div>
+      ) : jobs.length === 0 ? (
+        <div className="card p-12 text-center">
+          <Briefcase className="mx-auto h-9 w-9 text-[#64748b]" />
+          <h2 className="mt-3 text-base font-bold text-[#0f172a]">No matching jobs found</h2>
+          <p className="mt-1 text-sm text-[#64748b]">
+            Try clearing one or more filters or clicking Refresh Listings to fetch active openings.
+          </p>
+        </div>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-2">
+          {jobs.map((job) => {
+            const ml = scoresByJob[job.id];
+            const isSaved = savedIds.has(job.id);
+            return (
+              <article key={job.id} className="card-interactive flex flex-col justify-between p-5">
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h2 className="text-base font-bold text-[#0f172a]">{job.title}</h2>
+                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#475569]">
+                        <span className="inline-flex items-center gap-1 font-semibold">
+                          <Building2 className="h-3.5 w-3.5 text-[#64748b]" />
+                          {job.company}
+                        </span>
+                        <span className="inline-flex items-center gap-1">
+                          <MapPin className="h-3.5 w-3.5 text-[#64748b]" />
+                          {job.location}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-2">
+                      {ml && (
+                        <span className="badge badge-emerald font-mono">
+                          {Math.round(ml.overall_score)}/100 Match
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleToggleSave(job.id)}
+                        aria-label={isSaved ? 'Remove bookmark' : 'Save job'}
+                        className={`rounded-md border p-1.5 transition ${
+                          isSaved
+                            ? 'border-[#a7f3d0] bg-[#ecfdf5] text-[#059669]'
+                            : 'border-[#e2e8f0] text-[#64748b] hover:text-[#0f172a]'
+                        }`}
+                      >
+                        <Bookmark className={`h-4 w-4 ${isSaved ? 'fill-current' : ''}`} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Metadata badges */}
+                  <div className="mt-3 flex flex-wrap gap-1.5">
+                    <span className="badge badge-neutral capitalize">{job.location_type}</span>
+                    {job.experience_level && (
+                      <span className="badge badge-neutral capitalize">
+                        {job.experience_level} level
+                      </span>
+                    )}
+                    <span className="badge badge-neutral">Source: {job.source}</span>
+                    {ml && (
+                      <span className="badge badge-info font-mono">
+                        ATS KW {ml.keyword_alignment_pct}%
+                      </span>
+                    )}
+                  </div>
+
+                  {/* ML Skill Match Preview OR Job Extracted Skills */}
+                  {ml ? (
+                    <div className="mt-3.5 space-y-2 rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-3 text-xs">
+                      <div className="font-medium text-[#475569]">{ml.experience_compatibility}</div>
+                      {ml.matching_skills.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="font-semibold text-[#065f46]">Matched:</span>
+                          {ml.matching_skills.slice(0, 5).map((s) => (
+                            <span key={s} className="badge badge-emerald py-0 text-[10px]">
+                              {s}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {ml.missing_skills.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="font-semibold text-[#991b1b]">Missing:</span>
+                          {ml.missing_skills.slice(0, 5).map((s) => (
+                            <span key={s} className="badge badge-error py-0 text-[10px]">
+                              {s}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    job.skills_required &&
+                    job.skills_required.length > 0 && (
+                      <div className="mt-3 flex flex-wrap gap-1">
+                        {job.skills_required.slice(0, 6).map((s) => (
+                          <span key={s} className="badge badge-neutral text-[11px]">
+                            {s}
+                          </span>
+                        ))}
+                      </div>
+                    )
+                  )}
+                </div>
+
+                {/* Actions */}
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[#f1f5f9] pt-3">
+                  <button
+                    type="button"
+                    onClick={() => setActiveJobDetail(job)}
+                    className="btn btn-ghost btn-sm"
+                  >
+                    View Description
+                  </button>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleDeepAnalyzeJob(job)}
+                      disabled={analyzingJobId === job.id}
+                      className="btn btn-secondary btn-sm"
+                    >
+                      {analyzingJobId === job.id ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Analyzing…
+                        </>
+                      ) : (
+                        'Full ML Report'
+                      )}
+                    </button>
+
+                    {job.apply_url && (
+                      <a
+                        href={job.apply_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="btn btn-primary btn-sm"
+                      >
+                        Apply
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ── Job Description Detail Modal ─────────────────────────────────── */}
+      {activeJobDetail && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+        >
+          <div className="card max-h-[85vh] w-full max-w-2xl overflow-y-auto p-6 shadow-xl">
+            <div className="flex items-start justify-between gap-4 border-b border-[#e2e8f0] pb-4">
+              <div>
+                <h2 className="text-lg font-bold text-[#0f172a]">{activeJobDetail.title}</h2>
+                <p className="mt-0.5 text-xs text-[#475569]">
+                  {activeJobDetail.company} · {activeJobDetail.location} · Source:{' '}
+                  {activeJobDetail.source}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveJobDetail(null)}
+                aria-label="Close job description"
+                className="rounded-md p-1 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#0f172a]"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="mt-4 whitespace-pre-wrap text-sm leading-relaxed text-[#334155]">
+              {activeJobDetail.description}
+            </div>
+
+            <div className="mt-6 flex justify-end gap-2 border-t border-[#e2e8f0] pt-4">
+              <button
+                type="button"
+                onClick={() => setActiveJobDetail(null)}
+                className="btn btn-secondary btn-sm"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const j = activeJobDetail;
+                  setActiveJobDetail(null);
+                  void handleDeepAnalyzeJob(j);
+                }}
+                className="btn btn-primary btn-sm"
+              >
+                Compare Resume Against Role
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

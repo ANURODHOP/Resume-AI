@@ -6,7 +6,7 @@ import { logger } from '../lib/logger.js';
 // pdf-parse uses `export =` — use the TypeScript import-equals form in CJS output
 import pdfParse = require('pdf-parse');
 
-export const utilRouter = Router();
+export const utilRouter: Router = Router();
 
 const upload = multer({
   storage: multer.memoryStorage(),

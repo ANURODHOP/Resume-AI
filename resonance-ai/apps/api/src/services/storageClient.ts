@@ -20,6 +20,7 @@
 import { v4 as uuidv4 } from 'uuid';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { logger } from '../lib/logger.js';
+import { deleteLocalUpload, isLocalMode, saveLocalUpload } from '../lib/localStore.js';
 
 /** The Supabase Storage bucket that holds all resume files. */
 const BUCKET = 'resumes';
@@ -59,9 +60,20 @@ export async function uploadFileToStorage(
   userId: string,
   fileSizeBytes: number,
 ): Promise<UploadResult> {
-  const supabase = getSupabaseAdmin();
   const safeName = sanitiseFileName(originalName);
   const storagePath = `${userId}/${uuidv4()}-${safeName}`;
+
+  if (isLocalMode()) {
+    saveLocalUpload(storagePath, buffer);
+    return {
+      storagePath,
+      publicUrl: `/local-uploads/${storagePath}`,
+      fileName: safeName,
+      fileSizeBytes,
+    };
+  }
+
+  const supabase = getSupabaseAdmin();
 
   const { error: uploadError } = await supabase.storage
     .from(BUCKET)
@@ -100,6 +112,11 @@ export async function uploadFileToStorage(
  * @param storagePath - The full path within the bucket (not the full URL)
  */
 export async function deleteFileFromStorage(storagePath: string): Promise<void> {
+  if (isLocalMode()) {
+    deleteLocalUpload(storagePath);
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
 
   const { error } = await supabase.storage.from(BUCKET).remove([storagePath]);

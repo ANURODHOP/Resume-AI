@@ -15,7 +15,7 @@ const nextConfig = {
             "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
             "font-src 'self' https://fonts.gstatic.com",
             "img-src 'self' data: https:",
-            "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://challenges.cloudflare.com ws://localhost:4000 http://localhost:4000",
+            "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://challenges.cloudflare.com ws://localhost:4000 http://localhost:4000 http://127.0.0.1:4000",
             "frame-src https://challenges.cloudflare.com",
           ].join('; '),
         },

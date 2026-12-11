@@ -10,7 +10,7 @@ import {
 import { logger } from '../lib/logger.js';
 import { z } from 'zod';
 
-export const interviewRouter = Router();
+export const interviewRouter: Router = Router();
 
 // ─── POST /api/v1/interview/generate-questions ──────────────────────────────
 interviewRouter.post('/generate-questions', requireAuth, async (req: Request, res: Response) => {

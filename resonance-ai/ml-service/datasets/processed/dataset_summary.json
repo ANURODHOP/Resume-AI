@@ -1,0 +1,40 @@
+{
+  "dataset_version": "hf-resume-job-fit-v1.0",
+  "source": "huggingface:cnamuangtoun/resume-job-description-fit",
+  "total_samples": 7993,
+  "unique_resumes": 643,
+  "unique_jobs": 351,
+  "split_counts": {
+    "train": 5902,
+    "val": 1054,
+    "test": 1037
+  },
+  "split_unique_resumes": {
+    "train": 464,
+    "val": 92,
+    "test": 87
+  },
+  "label_distribution": {
+    "No Fit": 3999,
+    "Potential Fit": 1998,
+    "Good Fit": 1996
+  },
+  "label_distribution_by_split": {
+    "train": {
+      "No Fit": 2887,
+      "Good Fit": 1532,
+      "Potential Fit": 1483
+    },
+    "val": {
+      "No Fit": 591,
+      "Potential Fit": 252,
+      "Good Fit": 211
+    },
+    "test": {
+      "No Fit": 521,
+      "Potential Fit": 263,
+      "Good Fit": 253
+    }
+  },
+  "leakage_check_passed": true
+}

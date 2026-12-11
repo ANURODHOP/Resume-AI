@@ -1,925 +1,570 @@
 'use client';
 
-/**
- * app/(dashboard)/upload/page.tsx
- *
- * Resume Management Workspace — replaces the old single-upload interface.
- *
- * Features:
- *   • Live resume list with status badges and metadata
- *   • Row checkboxes for multi-select
- *   • Floating "Delete Selected (N)" action bar overlay
- *   • Star (★) toggle to set any resume as primary/active
- *   • Inline file picker for uploading additional resumes
- *   • Optimistic UI — state updates immediately, reverts on error
- *   • Toast notifications for success / error feedback
- */
-
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+import { useRouter, useSearchParams } from 'next/navigation';
+import Link from 'next/link';
 import {
-  listResumes,
-  uploadResumes,
+  analyzeResumeWithML,
   bulkDeleteResumes,
+  listDiscoveredJobs,
+  listResumes,
   setActiveResume,
+  uploadResumes,
+  type DiscoveredJob,
   type ResumeAsset,
 } from '@/lib/api';
-import { ALLOWED_MIME_TYPES, MAX_FILES } from '@/lib/stores/useOnboardingStore';
+import { MAX_FILES } from '@/lib/stores/useOnboardingStore';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  FileText,
+  Loader2,
+  Star,
+  Trash2,
+  UploadCloud,
+} from 'lucide-react';
 
-// ─── Upload Flow (parsing stepper) ───────────────────────────────────────────
-type UploadPhase = 'uploading' | 'pending' | 'parsing' | 'embedding' | 'done';
-type UploadFlow = { phase: UploadPhase; resumeIds: string[] };
+const ALLOWED_EXTENSIONS = ['.pdf', '.docx'];
+const MAX_SIZE_BYTES = 5 * 1024 * 1024;
 
-// ─── Toast ────────────────────────────────────────────────────────────────────
-type Toast = { id: number; message: string; type: 'success' | 'error' };
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-function formatDate(iso: string): string {
-  return new Date(iso).toLocaleDateString('en-US', {
-    month: 'short',
-    day: 'numeric',
-    year: 'numeric',
-  });
-}
+function UploadAndAnalyzeInner() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const initialJobId = searchParams.get('jobId');
 
-const STATUS_CONFIG: Record<
-  ResumeAsset['status'],
-  { label: string; badgeClass: string; dotColor: string }
-> = {
-  pending:   { label: 'Queued',     badgeClass: 'badge badge-info',    dotColor: 'var(--color-info)' },
-  parsing:   { label: 'Parsing…',   badgeClass: 'badge badge-warning', dotColor: 'var(--color-warning)' },
-  embedding: { label: 'Analysing…', badgeClass: 'badge badge-warning', dotColor: 'var(--color-warning)' },
-  ready:     { label: 'Ready',      badgeClass: 'badge badge-success', dotColor: 'var(--color-success)' },
-  error:     { label: 'Error',      badgeClass: 'badge badge-error',   dotColor: 'var(--color-error)' },
-};
-
-export default function UploadPage() {
   const [resumes, setResumes] = useState<ResumeAsset[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [isDeleting, setIsDeleting] = useState(false);
+  const [jobs, setJobs] = useState<DiscoveredJob[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [selectedResumeId, setSelectedResumeId] = useState<string>('');
+  const [selectedJobId, setSelectedJobId] = useState<string>(initialJobId ?? '');
+  const [jobTitle, setJobTitle] = useState<string>('');
+  const [jobDescription, setJobDescription] = useState<string>('');
+
+  const [isDragging, setIsDragging] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [isUploading, setIsUploading] = useState(false);
-  const [uploadFlow, setUploadFlow] = useState<UploadFlow | null>(null);
-  const [settingActiveId, setSettingActiveId] = useState<string | null>(null);
-  const [toasts, setToasts] = useState<Toast[]>([]);
-  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [previewResumeId, setPreviewResumeId] = useState<string | null>(null);
+
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const toastIdRef = useRef(0);
 
-  // ── Toast helpers ───────────────────────────────────────────────────────────
-  const addToast = useCallback((message: string, type: 'success' | 'error') => {
-    const id = ++toastIdRef.current;
-    setToasts((prev) => [...prev, { id, message, type }]);
-    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4000);
-  }, []);
-
-  // ── Load resumes ────────────────────────────────────────────────────────────
-  const loadResumes = useCallback(async () => {
+  const loadData = useCallback(async () => {
     try {
-      const { resumes: data } = await listResumes();
-      setResumes(data);
-    } catch {
-      addToast('Failed to load resumes. Please refresh.', 'error');
-    } finally {
-      setIsLoading(false);
-    }
-  }, [addToast]);
-
-  useEffect(() => {
-    void loadResumes();
-  }, [loadResumes]);
-
-  // ── Auto-Polling: refresh every 5s ONLY while any resume is processing ──────
-  // Uses a ref to the latest resumes state to avoid stale closures without
-  // putting `resumes` in the dep array (which would restart the interval on
-  // every poll result, causing a cascade of requests).
-  const resumesRef = useRef(resumes);
-  useEffect(() => { resumesRef.current = resumes; }, [resumes]);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      const hasProcessing = resumesRef.current.some((r) =>
-        ['pending', 'parsing', 'embedding'].includes(r.status),
-      );
-      if (hasProcessing) {
-        listResumes()
-          .then(({ resumes: data }) => setResumes(data))
-          .catch(() => { /* silent — toast already shown on initial load */ });
+      const [resData, jobData] = await Promise.allSettled([
+        listResumes(),
+        listDiscoveredJobs({ limit: 30 }),
+      ]);
+      if (resData.status === 'fulfilled') {
+        const list = resData.value.resumes;
+        setResumes(list);
+        const primary = list.find((r) => r.is_primary) ?? list[0];
+        if (primary) setSelectedResumeId((prev) => prev || primary.id);
       }
-    }, 2000); // 2s interval for faster processing feedback
-
-    return () => clearInterval(interval);
-  }, []); // empty deps — runs once, reads latest state via ref
-
-  // ── Selection ───────────────────────────────────────────────────────────────
-  const toggleSelect = (id: string) => {
-    setSelected((prev) => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectAll = () => {
-    if (selected.size === resumes.length) {
-      setSelected(new Set());
-    } else {
-      setSelected(new Set(resumes.map((r) => r.id)));
+      if (jobData.status === 'fulfilled') {
+        setJobs(jobData.value.jobs);
+        if (initialJobId) {
+          const matched = jobData.value.jobs.find((j) => j.id === initialJobId);
+          if (matched) {
+            setSelectedJobId(matched.id);
+            setJobTitle(matched.title);
+            setJobDescription(matched.description);
+          }
+        }
+      }
+    } catch {
+      setErrorMsg('Failed to load resumes or jobs. Please check API connection.');
+    } finally {
+      setLoading(false);
     }
+  }, [initialJobId]);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  // Poll while any resume is still parsing/embedding
+  useEffect(() => {
+    const hasPending = resumes.some((r) =>
+      ['pending', 'parsing', 'embedding'].includes(r.status),
+    );
+    if (!hasPending) return;
+    const timer = setInterval(() => {
+      void listResumes().then(({ resumes: updated }) => setResumes(updated)).catch(() => {});
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [resumes]);
+
+  const validateFiles = (files: File[]): File[] => {
+    const valid: File[] = [];
+    for (const f of files) {
+      const lower = f.name.toLowerCase();
+      const validExt = ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+      if (!validExt) {
+        setErrorMsg(`Unsupported file "${f.name}". Only PDF and DOCX files are allowed.`);
+        continue;
+      }
+      if (f.size > MAX_SIZE_BYTES || f.size === 0) {
+        setErrorMsg(`File "${f.name}" must be non-empty and under 5 MB.`);
+        continue;
+      }
+      valid.push(f);
+    }
+    return valid;
   };
 
-  // ── Upload ──────────────────────────────────────────────────────────────────
-  const handleFileInput = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    if (fileInputRef.current) fileInputRef.current.value = '';
-    if (files.length === 0) return;
+  const handleFilesSelected = async (rawFiles: File[]) => {
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    const validFiles = validateFiles(rawFiles);
+    if (validFiles.length === 0) return;
 
     const remaining = MAX_FILES - resumes.length;
     if (remaining <= 0) {
-      addToast(`You already have the maximum of ${MAX_FILES} resumes.`, 'error');
+      setErrorMsg(`Maximum of ${MAX_FILES} resumes reached. Delete an older resume first.`);
       return;
     }
 
-    const capped = files.slice(0, remaining);
     setIsUploading(true);
-    setUploadFlow({ phase: 'uploading', resumeIds: [] });
-
+    setUploadProgress(25);
     try {
-      const { resumes: newResumes } = await uploadResumes(capped);
-      setResumes((prev) => [...newResumes, ...prev]);
-      setUploadFlow({ phase: 'pending', resumeIds: newResumes.map((r) => r.id) });
-      addToast(
-        `${newResumes.length} resume${newResumes.length !== 1 ? 's' : ''} uploaded successfully.`,
-        'success',
-      );
+      const progressTimer = setInterval(() => {
+        setUploadProgress((p) => (p < 85 ? p + 15 : p));
+      }, 250);
+      const { resumes: created } = await uploadResumes(validFiles.slice(0, remaining));
+      clearInterval(progressTimer);
+      setUploadProgress(100);
+      setResumes((prev) => [...created, ...prev]);
+      if (created[0]) {
+        setSelectedResumeId(created[0].id);
+      }
+      setSuccessMsg(`Uploaded and parsed ${created.length} resume(s) successfully.`);
     } catch (err) {
-      setUploadFlow(null);
-      addToast(
-        err instanceof Error ? err.message : 'Upload failed. Please try again.',
-        'error',
-      );
+      setErrorMsg(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setIsUploading(false);
+      setTimeout(() => setUploadProgress(0), 600);
     }
   };
 
-  // ── Advance upload flow phase based on polling results ──────────────────────
-  useEffect(() => {
-    if (!uploadFlow || uploadFlow.phase === 'done' || uploadFlow.phase === 'uploading') return;
-    if (uploadFlow.resumeIds.length === 0) return;
+  const handleSetPrimary = async (id: string) => {
+    try {
+      await setActiveResume(id);
+      setResumes((prev) => prev.map((r) => ({ ...r, is_primary: r.id === id })));
+      setSelectedResumeId(id);
+      setSuccessMsg('Active resume updated.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update primary resume.');
+    }
+  };
 
-    const tracked = resumes.filter((r) => uploadFlow.resumeIds.includes(r.id));
-    if (tracked.length === 0) return;
+  const handleDeleteResume = async (id: string) => {
+    try {
+      await bulkDeleteResumes([id]);
+      setResumes((prev) => prev.filter((r) => r.id !== id));
+      if (selectedResumeId === id) {
+        const next = resumes.find((r) => r.id !== id);
+        setSelectedResumeId(next?.id ?? '');
+      }
+      setSuccessMsg('Resume deleted.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete resume.');
+    }
+  };
 
-    const allSettled = tracked.every((r) => r.status === 'ready' || r.status === 'error');
-    if (allSettled) {
-      setUploadFlow((prev) => prev ? { ...prev, phase: 'done' } : null);
-      setTimeout(() => setUploadFlow(null), 3000);
+  const handleSelectDiscoveredJob = (jobId: string) => {
+    setSelectedJobId(jobId);
+    const found = jobs.find((j) => j.id === jobId);
+    if (found) {
+      setJobTitle(found.title);
+      setJobDescription(found.description);
+    }
+  };
+
+  const handleRunAnalysis = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+
+    if (!selectedResumeId) {
+      setErrorMsg('Please upload or select a parsed resume first.');
+      return;
+    }
+    if (jobDescription.trim().length < 20) {
+      setErrorMsg('Please enter a job description (at least 20 characters) or pick a discovered job.');
       return;
     }
 
-    const statuses = tracked.map((r) => r.status);
-    if (statuses.some((s) => s === 'embedding') && uploadFlow.phase !== 'embedding') {
-      setUploadFlow((prev) => prev ? { ...prev, phase: 'embedding' } : null);
-    } else if (statuses.some((s) => s === 'parsing') && uploadFlow.phase === 'pending') {
-      setUploadFlow((prev) => prev ? { ...prev, phase: 'parsing' } : null);
-    }
-  }, [resumes, uploadFlow]);
-
-  // ── Bulk Delete ─────────────────────────────────────────────────────────────
-  const handleBulkDelete = async () => {
-    if (selected.size === 0) return;
-    setIsDeleting(true);
-    setShowDeleteConfirm(false);
-
-    const idsToDelete = Array.from(selected);
-
-    // Optimistic update
-    setResumes((prev) => prev.filter((r) => !idsToDelete.includes(r.id)));
-    setSelected(new Set());
-
+    setIsAnalyzing(true);
     try {
-      const { deletedIds } = await bulkDeleteResumes(idsToDelete);
-      addToast(
-        `${deletedIds.length} resume${deletedIds.length !== 1 ? 's' : ''} deleted.`,
-        'success',
-      );
-      // Reload to get the accurate is_primary state after potential promotion
-      void loadResumes();
+      const result = await analyzeResumeWithML({
+        resumeId: selectedResumeId,
+        jobId: selectedJobId || undefined,
+        jobTitle: jobTitle.trim() || 'Target Role',
+        jobDescription: jobDescription.trim(),
+      });
+      router.push(`/dashboard/analysis/${result.analysisId}`);
     } catch (err) {
-      // Revert optimistic update on failure
-      addToast(
-        err instanceof Error ? err.message : 'Delete failed. Please try again.',
-        'error',
-      );
-      void loadResumes();
-    } finally {
-      setIsDeleting(false);
+      setErrorMsg(err instanceof Error ? err.message : 'ML analysis failed. Please try again.');
+      setIsAnalyzing(false);
     }
   };
 
-  // ── Set Active ──────────────────────────────────────────────────────────────
-  const handleSetActive = async (resumeId: string) => {
-    if (settingActiveId) return;
-    setSettingActiveId(resumeId);
+  const selectedResume = resumes.find((r) => r.id === selectedResumeId) ?? null;
+  const previewResume = resumes.find((r) => r.id === previewResumeId) ?? null;
+  const parsedPreview = previewResume?.parsed_json as Record<string, unknown> | null;
 
-    // Optimistic update
-    setResumes((prev) =>
-      prev.map((r) => ({ ...r, is_primary: r.id === resumeId })),
-    );
-
-    try {
-      await setActiveResume(resumeId);
-      addToast('Primary resume updated.', 'success');
-    } catch (err) {
-      addToast(
-        err instanceof Error ? err.message : 'Failed to update primary resume.',
-        'error',
-      );
-      void loadResumes(); // revert to server state
-    } finally {
-      setSettingActiveId(null);
-    }
-  };
-
-  const selectedCount = selected.size;
-  const allSelected = resumes.length > 0 && selected.size === resumes.length;
-  const someSelected = selected.size > 0 && selected.size < resumes.length;
-
-  // ─────────────────────────────────────────────────────────────────────────────
   return (
-    <div style={{ maxWidth: '920px', animation: 'fadeIn 0.35s ease forwards' }}>
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-[#0f172a]">
+          Resume Upload &amp; Job Compatibility Analyzer
+        </h1>
+        <p className="mt-1 text-sm text-[#475569]">
+          Upload your PDF or DOCX resume, inspect extracted structure, and evaluate fit against any job description using our trained ML model.
+        </p>
+      </div>
 
-      {/* ── Page Header ───────────────────────────────────────────────────── */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          flexWrap: 'wrap',
-          gap: 'var(--space-4)',
-          marginBottom: 'var(--space-8)',
-        }}
-      >
-        <div>
-          <h1 style={{ fontSize: '22px', fontWeight: 800, marginBottom: 4, letterSpacing: '-0.04em' }}>
-            Resume Library
-          </h1>
-          <p style={{ color: 'var(--color-text-muted)', fontSize: 'var(--text-xs)', margin: 0, letterSpacing: '-0.01em' }}>
-            {isLoading
-              ? 'Loading…'
-              : `${resumes.length} of ${MAX_FILES} · Your primary resume is used for job matching`}
-          </p>
+      {errorMsg && (
+        <div
+          role="alert"
+          className="flex items-center gap-2.5 rounded-lg border border-[#fecaca] bg-[#fef2f2] px-4 py-3 text-sm text-[#991b1b]"
+        >
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>{errorMsg}</span>
         </div>
-      </div>
+      )}
 
-      {/* ── Dropzone Area ───────────────────────────────────────────────────── */}
-      <div
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={(e) => {
-          e.preventDefault();
-          if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-            handleFileInput({ target: { files: e.dataTransfer.files } } as any);
-          }
-        }}
-        onClick={() => {
-          if (!isUploading && resumes.length < MAX_FILES) {
-            fileInputRef.current?.click();
-          }
-        }}
-        style={{
-          border: '2px dashed var(--color-border-subtle)',
-          borderRadius: 'var(--radius-lg)',
-          padding: 'var(--space-8)',
-          textAlign: 'center',
-          cursor: (isUploading || resumes.length >= MAX_FILES) ? 'not-allowed' : 'pointer',
-          background: 'rgba(255,255,255,0.02)',
-          marginBottom: 'var(--space-8)',
-          transition: 'all 0.2s',
-          opacity: (isUploading || resumes.length >= MAX_FILES) ? 0.6 : 1,
-        }}
-      >
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept={ALLOWED_MIME_TYPES.join(',')}
-          style={{ display: 'none' }}
-          onChange={handleFileInput}
-          disabled={isUploading || resumes.length >= MAX_FILES}
-        />
-        
-        {isUploading ? (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" style={{ animation: 'spin 1s linear infinite', marginBottom: 16 }} aria-hidden="true">
-              <circle cx="12" cy="12" r="10" stroke="var(--color-primary)" strokeWidth="2" opacity="0.2" />
-              <path d="M12 2a10 10 0 0 1 10 10" stroke="var(--color-primary)" strokeWidth="2" strokeLinecap="round" />
-            </svg>
-            <h3 style={{ fontSize: '16px', fontWeight: 600, color: 'var(--color-text-primary)' }}>Uploading...</h3>
-          </div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-            <div style={{
-              width: 56, height: 56, borderRadius: 16, margin: '0 auto 16px',
-              background: 'linear-gradient(135deg, rgba(109,40,217,0.1), rgba(109,40,217,0.02))',
-              border: '1px solid rgba(109,40,217,0.1)',
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-            }}>
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#a78bfa" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>
-              </svg>
-            </div>
-            <h3 style={{ fontSize: '16px', fontWeight: 600, margin: '0 0 6px', color: 'var(--color-text-primary)', letterSpacing: '-0.01em' }}>
-              {resumes.length >= MAX_FILES ? 'Storage limit reached' : 'Upload New Resume'}
-            </h3>
-            <p style={{ fontSize: '13px', color: 'var(--color-text-muted)', margin: 0, maxWidth: 300, lineHeight: 1.5 }}>
-              {resumes.length >= MAX_FILES 
-                ? 'Delete an existing resume to free up space.' 
-                : 'Drag and drop your PDF or DOCX file here, or click to browse.'}
+      {successMsg && (
+        <div className="flex items-center gap-2.5 rounded-lg border border-[#a7f3d0] bg-[#ecfdf5] px-4 py-3 text-sm text-[#065f46]">
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
+          <span>{successMsg}</span>
+        </div>
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-12">
+        {/* ── Left Column: Upload & Resume Library ───────────────────────── */}
+        <div className="space-y-6 lg:col-span-5">
+          {/* Drag and drop zone */}
+          <div className="card p-5">
+            <h2 className="text-sm font-bold text-[#0f172a]">1. Upload Resume (PDF or DOCX)</h2>
+            <p className="mt-1 text-xs text-[#64748b]">
+              Max 5 MB per file · Up to {MAX_FILES} stored resumes
             </p>
+
+            <div
+              role="button"
+              tabIndex={0}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files?.length) {
+                  void handleFilesSelected(Array.from(e.dataTransfer.files));
+                }
+              }}
+              onClick={() => !isUploading && fileInputRef.current?.click()}
+              onKeyDown={(e) => {
+                if ((e.key === 'Enter' || e.key === ' ') && !isUploading) {
+                  fileInputRef.current?.click();
+                }
+              }}
+              className={`mt-4 flex cursor-pointer flex-col items-center justify-center rounded-lg border-2 border-dashed p-6 text-center transition ${
+                isDragging
+                  ? 'border-[#059669] bg-[#ecfdf5]'
+                  : 'border-[#cbd5e1] bg-[#f8fafc] hover:border-[#94a3b8]'
+              }`}
+            >
+              <UploadCloud className="h-8 w-8 text-[#059669]" />
+              <div className="mt-2 text-sm font-semibold text-[#0f172a]">
+                {isUploading ? 'Uploading & parsing…' : 'Drop PDF or DOCX here, or click to browse'}
+              </div>
+              <div className="mt-1 text-xs text-[#64748b]">
+                Extracts contact info, skills, experience, projects &amp; layout signals
+              </div>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  if (fileInputRef.current) fileInputRef.current.value = '';
+                  if (files.length) void handleFilesSelected(files);
+                }}
+              />
+            </div>
+
+            {uploadProgress > 0 && (
+              <div className="mt-3">
+                <div className="mb-1 flex justify-between text-xs text-[#475569]">
+                  <span>Processing document</span>
+                  <span className="font-mono">{uploadProgress}%</span>
+                </div>
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[#e2e8f0]">
+                  <div
+                    className="h-full rounded-full bg-[#059669] transition-all duration-200"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
-        )}
-      </div>
 
-      {/* ── Parsing Stepper ──────────────────────────────────────────────── */}
-      {uploadFlow && (() => {
-        const phase = uploadFlow.phase;
-        const steps: { key: UploadPhase | 'pending'; label: string; activeLabel: string }[] = [
-          { key: 'uploading', label: 'Upload',           activeLabel: 'Uploading…' },
-          { key: 'parsing',   label: 'Extract Text',     activeLabel: 'Extracting Text…' },
-          { key: 'embedding', label: 'Generate Vectors', activeLabel: 'Generating Vectors…' },
-        ];
-        const stepPhaseOrder: UploadPhase[] = ['uploading', 'parsing', 'embedding'];
+          {/* Stored Resumes List */}
+          <div className="card p-5">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-bold text-[#0f172a]">
+                Resume Library ({resumes.length}/{MAX_FILES})
+              </h2>
+            </div>
 
-        return (
-          <div
-            style={{
-              marginBottom: 'var(--space-6)',
-              padding: 'var(--space-5) var(--space-6)',
-              borderRadius: 'var(--radius-lg)',
-              background: phase === 'done'
-                ? 'rgba(20,184,166,0.06)'
-                : 'rgba(109,40,217,0.06)',
-              border: `1px solid ${phase === 'done' ? 'rgba(20,184,166,0.2)' : 'rgba(109,40,217,0.2)'}`,
-              transition: 'all 0.3s ease',
-              animation: phase === 'done' ? 'fadeOut 0.5s ease 2.5s forwards' : 'fadeIn 0.3s ease forwards',
-            }}
-          >
-            {phase === 'done' ? (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
-                <span style={{ color: 'var(--color-success)', fontSize: '18px' }}>✓</span>
-                <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--color-success)' }}>
-                  Resume ready!
-                </span>
-                <a
-                  href="/dashboard/matches"
-                  style={{
-                    marginLeft: 'auto',
-                    fontSize: 'var(--text-xs)',
-                    color: 'var(--color-teal-soft)',
-                    fontWeight: 600,
-                    textDecoration: 'none',
-                    letterSpacing: '-0.01em',
-                  }}
-                >
-                  View Job Matches →
-                </a>
+            {loading ? (
+              <div className="py-6 text-center text-xs text-[#64748b]">Loading resumes…</div>
+            ) : resumes.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-[#cbd5e1] bg-[#f8fafc] p-5 text-center text-xs text-[#64748b]">
+                No resumes uploaded yet. Drop a PDF or DOCX above to begin.
               </div>
             ) : (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-                {steps.map((step, i) => {
-                  const stepIdx = stepPhaseOrder.indexOf(step.key as UploadPhase);
-                  const mappedPhaseIdx = stepPhaseOrder.indexOf(
-                    phase === 'pending' ? 'parsing' : phase as UploadPhase
-                  );
-                  const isDone = stepIdx < mappedPhaseIdx;
-                  const isActive = stepIdx === mappedPhaseIdx;
-
+              <div className="space-y-2.5">
+                {resumes.map((r) => {
+                  const isSelected = r.id === selectedResumeId;
                   return (
-                    <Fragment key={step.key}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-                        {isDone ? (
-                          <span style={{
-                            width: 22, height: 22, borderRadius: '50%',
-                            background: 'rgba(20,184,166,0.15)',
-                            border: '1px solid rgba(20,184,166,0.4)',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            fontSize: '11px', color: 'var(--color-success)', flexShrink: 0,
-                          }}>✓</span>
-                        ) : isActive ? (
-                          <span style={{
-                            width: 22, height: 22, borderRadius: '50%',
-                            background: 'rgba(109,40,217,0.15)',
-                            border: '1px solid rgba(109,40,217,0.4)',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            flexShrink: 0,
-                          }}>
-                            <span style={{
-                              width: 8, height: 8, borderRadius: '50%',
-                              background: 'var(--color-accent-electric)',
-                              animation: 'pulse-glow 1.5s ease-in-out infinite',
-                            }} />
-                          </span>
-                        ) : (
-                          <span style={{
-                            width: 22, height: 22, borderRadius: '50%',
-                            background: 'rgba(255,255,255,0.04)',
-                            border: '1px solid var(--color-border-subtle)',
-                            display: 'flex', alignItems: 'center', justifyContent: 'center',
-                            flexShrink: 0,
-                          }}>
-                            <span style={{ width: 6, height: 6, borderRadius: '50%', background: 'var(--color-text-muted)' }} />
-                          </span>
-                        )}
-                        <span style={{
-                          fontSize: 'var(--text-xs)',
-                          fontWeight: isActive ? 600 : 400,
-                          color: isDone
-                            ? 'var(--color-success)'
-                            : isActive
-                            ? 'var(--color-text-primary)'
-                            : 'var(--color-text-muted)',
-                          whiteSpace: 'nowrap',
-                        }}>
-                          {isActive ? step.activeLabel : step.label}
-                        </span>
-                        {isActive && (
-                          <svg width="12" height="12" viewBox="0 0 24 24" fill="none"
-                            style={{ animation: 'spin 0.8s linear infinite', flexShrink: 0 }} aria-hidden="true">
-                            <circle cx="12" cy="12" r="10" stroke="var(--color-accent-electric)" strokeWidth="2" opacity="0.2" />
-                            <path d="M12 2a10 10 0 0 1 10 10" stroke="var(--color-accent-electric)" strokeWidth="2" strokeLinecap="round" />
-                          </svg>
-                        )}
+                    <div
+                      key={r.id}
+                      className={`rounded-lg border p-3 transition ${
+                        isSelected
+                          ? 'border-[#059669] bg-[#ecfdf5]/50'
+                          : 'border-[#e2e8f0] bg-white hover:border-[#cbd5e1]'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedResumeId(r.id)}
+                          className="flex min-w-0 flex-1 items-start gap-2.5 text-left"
+                        >
+                          <FileText className="mt-0.5 h-4 w-4 shrink-0 text-[#059669]" />
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-semibold text-[#0f172a]">
+                              {r.file_name}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[#64748b]">
+                              <span>{formatBytes(r.file_size_bytes)}</span>
+                              <span>·</span>
+                              <span className="capitalize">{r.status}</span>
+                              {r.is_primary && (
+                                <span className="badge badge-emerald py-0 text-[10px]">Primary</span>
+                              )}
+                            </div>
+                          </div>
+                        </button>
+
+                        <div className="flex shrink-0 items-center gap-1">
+                          {!r.is_primary && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetPrimary(r.id)}
+                              title="Set as primary resume"
+                              className="rounded p-1.5 text-[#64748b] hover:bg-[#f1f5f9] hover:text-[#059669]"
+                            >
+                              <Star className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPreviewResumeId((cur) => (cur === r.id ? null : r.id))
+                            }
+                            className="rounded px-2 py-1 text-[11px] font-semibold text-[#475569] hover:bg-[#f1f5f9]"
+                          >
+                            {previewResumeId === r.id ? 'Hide' : 'Preview'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteResume(r.id)}
+                            title="Delete resume"
+                            className="rounded p-1.5 text-[#64748b] hover:bg-[#fef2f2] hover:text-[#dc2626]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      {i < steps.length - 1 && (
-                        <div key={`sep-${i}`} style={{
-                          flex: 1, height: 1,
-                          background: 'var(--color-border-subtle)',
-                          minWidth: 16, maxWidth: 48,
-                        }} />
-                      )}
-                    </Fragment>
+                    </div>
                   );
                 })}
               </div>
             )}
           </div>
-        );
-      })()}
 
-      {/* ── Capacity Bar ──────────────────────────────────────────────────── */}
-      {!isLoading && resumes.length > 0 && (
-        <div style={{ marginBottom: 'var(--space-6)' }}>
-          <div className="progress-track">
-            <div
-              className="progress-fill"
-              style={{ width: `${(resumes.length / MAX_FILES) * 100}%` }}
-              role="progressbar"
-              aria-valuenow={resumes.length}
-              aria-valuemin={0}
-              aria-valuemax={MAX_FILES}
-              aria-label={`${resumes.length} of ${MAX_FILES} resume slots used`}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* ── Resume Table ──────────────────────────────────────────────────── */}
-      <div className="glass-card" style={{ overflow: 'hidden' }}>
-
-        {/* Table header */}
-        {!isLoading && resumes.length > 0 && (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: '40px 1fr 100px 110px 80px 48px',
-              alignItems: 'center',
-              padding: 'var(--space-3) var(--space-5)',
-              borderBottom: '1px solid var(--color-border-subtle)',
-              fontSize: 'var(--text-xs)',
-              fontWeight: 600,
-              color: 'var(--color-text-muted)',
-              textTransform: 'uppercase',
-              letterSpacing: '0.06em',
-            }}
-          >
-            {/* Select All checkbox */}
-            <div style={{ display: 'flex', alignItems: 'center' }}>
-              <input
-                type="checkbox"
-                id="select-all-checkbox"
-                checked={allSelected}
-                ref={(el) => { if (el) el.indeterminate = someSelected; }}
-                onChange={toggleSelectAll}
-                aria-label="Select all resumes"
-                style={{ cursor: 'pointer', accentColor: 'var(--color-accent-primary)' }}
-              />
-            </div>
-            <span>File</span>
-            <span>Status</span>
-            <span>Uploaded</span>
-            <span>Size</span>
-            <span style={{ textAlign: 'center' }}>Active</span>
-          </div>
-        )}
-
-        {/* Loading skeletons */}
-        {isLoading && (
-          <div style={{ padding: 'var(--space-4)' }}>
-            {[1, 2, 3].map((i) => (
-              <div
-                key={i}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: '40px 1fr 100px 110px 80px 48px',
-                  alignItems: 'center',
-                  gap: 'var(--space-4)',
-                  padding: 'var(--space-4) var(--space-2)',
-                  borderBottom: i < 3 ? '1px solid var(--color-border-subtle)' : 'none',
-                }}
-              >
-                <div className="skeleton" style={{ width: '16px', height: '16px', borderRadius: '4px' }} />
-                <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
-                  <div className="skeleton" style={{ width: '36px', height: '36px', borderRadius: 'var(--radius-sm)', flexShrink: 0 }} />
-                  <div>
-                    <div className="skeleton" style={{ width: '160px', height: '14px', marginBottom: '6px' }} />
-                    <div className="skeleton" style={{ width: '80px', height: '11px' }} />
-                  </div>
-                </div>
-                <div className="skeleton" style={{ width: '64px', height: '20px', borderRadius: '999px' }} />
-                <div className="skeleton" style={{ width: '80px', height: '14px' }} />
-                <div className="skeleton" style={{ width: '48px', height: '14px' }} />
-                <div className="skeleton" style={{ width: '24px', height: '24px', borderRadius: '50%', margin: '0 auto' }} />
-              </div>
-            ))}
-          </div>
-        )}
-
-        {/* Empty state */}
-        {!isLoading && resumes.length === 0 && (
-          <div
-            style={{
-              textAlign: 'center',
-              padding: 'var(--space-16) var(--space-8)',
-            }}
-          >
-            <div
-              style={{
-                width: '64px',
-                height: '64px',
-                borderRadius: '50%',
-                background: 'var(--color-accent-subtle)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                margin: '0 auto var(--space-4)',
-              }}
-            >
-              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="var(--color-accent-electric)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="17 8 12 3 7 8" />
-                <line x1="12" y1="3" x2="12" y2="15" />
-              </svg>
-            </div>
-            <h3 style={{ fontSize: 'var(--text-lg)', marginBottom: 'var(--space-2)' }}>
-              No resumes yet
-            </h3>
-            <p style={{ color: 'var(--color-text-muted)', fontSize: 'var(--text-sm)', marginBottom: 'var(--space-5)' }}>
-              Upload your first resume to start matching with opportunities.
-            </p>
-            <button
-              id="empty-upload-btn"
-              type="button"
-              className="btn btn-primary"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={isUploading}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <line x1="12" y1="5" x2="12" y2="19" />
-                <line x1="5" y1="12" x2="19" y2="12" />
-              </svg>
-              Upload Your First Resume
-            </button>
-          </div>
-        )}
-
-        {/* Resume rows */}
-        {!isLoading && resumes.map((resume, idx) => {
-          const isChecked = selected.has(resume.id);
-          const statusCfg = STATUS_CONFIG[resume.status];
-          const isProcessing = ['pending', 'parsing', 'embedding'].includes(resume.status);
-          const isSettingThisActive = settingActiveId === resume.id;
-
-          return (
-            <div
-              key={resume.id}
-              style={{
-                display: 'grid',
-                gridTemplateColumns: '40px 1fr 100px 110px 80px 48px',
-                alignItems: 'center',
-                padding: 'var(--space-4) var(--space-5)',
-                borderBottom: idx < resumes.length - 1 ? '1px solid var(--color-border-subtle)' : 'none',
-                background: isChecked
-                  ? 'rgba(109, 40, 217, 0.07)'
-                  : resume.is_primary
-                  ? 'rgba(13, 148, 136, 0.03)'
-                  : 'transparent',
-                transition: 'background var(--transition-fast)',
-              }}
-            >
-              {/* Checkbox */}
-              <div style={{ display: 'flex', alignItems: 'center' }}>
-                <input
-                  type="checkbox"
-                  id={`select-${resume.id}`}
-                  checked={isChecked}
-                  onChange={() => toggleSelect(resume.id)}
-                  aria-label={`Select ${resume.file_name}`}
-                  style={{ cursor: 'pointer', accentColor: 'var(--color-accent-primary)' }}
-                />
-              </div>
-
-              {/* File info */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)', overflow: 'hidden' }}>
-                {/* File type badge */}
-                <div
-                  style={{
-                    width: '36px',
-                    height: '36px',
-                    borderRadius: 'var(--radius-sm)',
-                    background: resume.file_name.endsWith('.pdf')
-                      ? 'rgba(239,68,68,0.12)'
-                      : 'rgba(59,130,246,0.12)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    flexShrink: 0,
-                    fontSize: '9px',
-                    fontWeight: 700,
-                    letterSpacing: '0.04em',
-                    color: resume.file_name.endsWith('.pdf') ? '#ef4444' : '#3b82f6',
-                    border: `1px solid ${resume.file_name.endsWith('.pdf') ? 'rgba(239,68,68,0.2)' : 'rgba(59,130,246,0.2)'}`,
-                  }}
-                >
-                  {resume.file_name.endsWith('.pdf') ? 'PDF' : 'DOC'}
-                </div>
-
-                <div style={{ overflow: 'hidden' }}>
-                  <p
-                    style={{
-                      fontSize: 'var(--text-sm)',
-                      fontWeight: resume.is_primary ? 600 : 400,
-                      color: resume.is_primary ? 'var(--color-text-primary)' : 'var(--color-text-secondary)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      margin: 0,
-                      letterSpacing: '-0.01em',
-                    }}
-                  >
-                    {resume.file_name}
-                  </p>
-                  {resume.is_primary && (
-                    <span
-                      style={{
-                        fontSize: '10px',
-                        color: 'var(--color-teal-soft)',
-                        fontWeight: 700,
-                        letterSpacing: '0.02em',
-                      }}
-                    >
-                      ★ Primary
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Status badge */}
-              <div>
-                <span
-                  className={statusCfg.badgeClass}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: '5px' }}
-                >
-                  <span
-                    style={{
-                      width: '6px',
-                      height: '6px',
-                      borderRadius: '50%',
-                      background: statusCfg.dotColor,
-                      flexShrink: 0,
-                      animation: isProcessing ? 'pulse-glow 1.5s ease-in-out infinite' : 'none',
-                    }}
-                  />
-                  {statusCfg.label}
-                </span>
-              </div>
-
-              {/* Upload date */}
-              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                {formatDate(resume.created_at)}
-              </span>
-
-              {/* File size */}
-              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-muted)' }}>
-                {formatBytes(resume.file_size_bytes)}
-              </span>
-
-              {/* Active toggle (star button) */}
-              <div style={{ display: 'flex', justifyContent: 'center' }}>
+          {/* Parsed Resume Preview */}
+          {previewResume && parsedPreview && (
+            <div className="card p-5">
+              <div className="flex items-center justify-between border-b border-[#e2e8f0] pb-3">
+                <h3 className="text-sm font-bold text-[#0f172a]">
+                  Parsed Preview: {previewResume.file_name}
+                </h3>
                 <button
                   type="button"
-                  id={`set-active-${resume.id}`}
-                  onClick={() => !resume.is_primary && handleSetActive(resume.id)}
-                  disabled={resume.is_primary || !!settingActiveId}
-                  aria-label={resume.is_primary ? 'Current primary resume' : `Set ${resume.file_name} as primary`}
-                  data-tooltip={resume.is_primary ? 'Current primary' : 'Set as primary'}
-                  style={{
-                    background: 'none',
-                    border: 'none',
-                    cursor: resume.is_primary ? 'default' : 'pointer',
-                    padding: 'var(--space-2)',
-                    borderRadius: 'var(--radius-sm)',
-                    color: resume.is_primary
-                      ? 'var(--color-teal)'
-                      : isSettingThisActive
-                      ? 'var(--color-accent-electric)'
-                      : 'var(--color-text-muted)',
-                    fontSize: '18px',
-                    lineHeight: 1,
-                    transition: 'color var(--transition-fast), transform var(--transition-fast)',
-                    transform: isSettingThisActive ? 'scale(1.2)' : 'scale(1)',
-                  }}
-                  onMouseEnter={(e) => {
-                    if (!resume.is_primary) {
-                      (e.currentTarget as HTMLButtonElement).style.color = 'var(--color-teal)';
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!resume.is_primary) {
-                      (e.currentTarget as HTMLButtonElement).style.color = 'var(--color-text-muted)';
-                    }
-                  }}
+                  onClick={() => setPreviewResumeId(null)}
+                  className="text-xs font-medium text-[#64748b] hover:text-[#0f172a]"
                 >
-                  {isSettingThisActive ? (
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" style={{ animation: 'spin 0.8s linear infinite' }} aria-hidden="true">
-                      <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" opacity="0.2" />
-                      <path d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                    </svg>
-                  ) : (
-                    resume.is_primary ? '★' : '☆'
-                  )}
+                  Close
                 </button>
               </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* ── Floating Bulk Delete Action Bar ──────────────────────────────── */}
-      {selectedCount > 0 && (
-        <div
-          className="animate-slide-in-down"
-          role="toolbar"
-          aria-label="Bulk action bar"
-          style={{
-            position: 'fixed',
-            bottom: 'var(--space-8)',
-            left: '50%',
-            transform: 'translateX(-50%)',
-            background: 'var(--color-bg-overlay)',
-            border: '1px solid var(--color-border)',
-            borderRadius: 'var(--radius-xl)',
-            padding: 'var(--space-3) var(--space-5)',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 'var(--space-4)',
-            boxShadow: 'var(--shadow-lg), 0 0 40px rgba(0,0,0,0.5)',
-            backdropFilter: 'blur(20px)',
-            WebkitBackdropFilter: 'blur(20px)',
-            zIndex: 'var(--z-overlay)' as unknown as number,
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <span style={{ fontSize: 'var(--text-sm)', color: 'var(--color-text-secondary)' }}>
-            <strong style={{ color: 'var(--color-text-primary)' }}>{selectedCount}</strong>{' '}
-            resume{selectedCount !== 1 ? 's' : ''} selected
-          </span>
-
-          <div style={{ width: '1px', height: '20px', background: 'var(--color-border-subtle)' }} />
-
-          {!showDeleteConfirm ? (
-            <button
-              id="bulk-delete-btn"
-              type="button"
-              className="btn btn-danger btn-sm"
-              onClick={() => setShowDeleteConfirm(true)}
-              disabled={isDeleting}
-            >
-              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <polyline points="3 6 5 6 21 6" />
-                <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                <path d="M10 11v6M14 11v6" />
-                <path d="M9 6V4h6v2" />
-              </svg>
-              Delete Selected ({selectedCount})
-            </button>
-          ) : (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-3)' }}>
-              <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-error)' }}>
-                This cannot be undone.
-              </span>
-              <button
-                id="bulk-delete-confirm-btn"
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={handleBulkDelete}
-                disabled={isDeleting}
-              >
-                {isDeleting ? (
-                  <>
-                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" style={{ animation: 'spin 0.8s linear infinite' }} aria-hidden="true">
-                      <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="2" opacity="0.2" />
-                      <path d="M12 2a10 10 0 0 1 10 10" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                    </svg>
-                    Deleting…
-                  </>
-                ) : (
-                  'Confirm Delete'
-                )}
-              </button>
-              <button
-                id="bulk-delete-cancel-btn"
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => setShowDeleteConfirm(false)}
-              >
-                Cancel
-              </button>
+              <div className="mt-3 space-y-2.5 text-xs text-[#475569]">
+                <div>
+                  <span className="font-semibold text-[#0f172a]">Candidate: </span>
+                  {String(parsedPreview['full_name'] || parsedPreview['name'] || 'Not detected')}
+                </div>
+                <div>
+                  <span className="font-semibold text-[#0f172a]">Email: </span>
+                  {String(parsedPreview['email'] || 'Not detected')}
+                </div>
+                <div>
+                  <span className="font-semibold text-[#0f172a]">Total Experience: </span>
+                  {String(parsedPreview['total_experience'] ?? 0)} yrs
+                </div>
+                <div>
+                  <div className="mb-1 font-semibold text-[#0f172a]">Extracted Skills</div>
+                  <div className="flex flex-wrap gap-1">
+                    {(Array.isArray(parsedPreview['skills'])
+                      ? (parsedPreview['skills'] as string[])
+                      : []
+                    )
+                      .slice(0, 18)
+                      .map((s) => (
+                        <span key={s} className="badge badge-neutral">
+                          {s}
+                        </span>
+                      ))}
+                  </div>
+                </div>
+              </div>
             </div>
           )}
         </div>
-      )}
 
-      {/* ── Toast Notifications ────────────────────────────────────────── */}
-      <div
-        aria-live="polite"
-        aria-label="Notifications"
-        style={{
-          position: 'fixed',
-          top: 'var(--space-6)',
-          right: 'var(--space-6)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 'var(--space-3)',
-          zIndex: 'var(--z-toast)' as unknown as number,
-          pointerEvents: 'none',
-        }}
-      >
-        {toasts.map((toast) => (
-          <div
-            key={toast.id}
-            role="status"
-            className="animate-slide-in-right"
-            style={{
-              background: toast.type === 'success'
-                ? 'rgba(34,197,94,0.1)'
-                : 'rgba(248,113,113,0.1)',
-              border: `1px solid ${toast.type === 'success' ? 'rgba(34,197,94,0.25)' : 'rgba(248,113,113,0.25)'}`,
-              borderRadius: 'var(--radius-md)',
-              padding: 'var(--space-3) var(--space-4)',
-              color: toast.type === 'success' ? 'var(--color-success)' : 'var(--color-error)',
-              fontSize: 'var(--text-sm)',
-              fontWeight: 500,
-              backdropFilter: 'blur(20px)',
-              WebkitBackdropFilter: 'blur(20px)',
-              maxWidth: '300px',
-              display: 'flex',
-              alignItems: 'center',
-              gap: 'var(--space-3)',
-              boxShadow: '0 4px 20px rgba(0,0,0,0.5)',
-              pointerEvents: 'all',
-            }}
-          >
-            {toast.type === 'success' ? (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            ) : (
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="10" />
-                <line x1="15" y1="9" x2="9" y2="15" />
-                <line x1="9" y1="9" x2="15" y2="15" />
-              </svg>
+        {/* ── Right Column: Target Job Description & Analyze Form ────────── */}
+        <div className="lg:col-span-7">
+          <form onSubmit={handleRunAnalysis} className="card space-y-5 p-6">
+            <div className="flex items-center justify-between border-b border-[#e2e8f0] pb-4">
+              <div>
+                <h2 className="text-base font-bold text-[#0f172a]">
+                  2. Target Job Description
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748b]">
+                  Evaluating:{' '}
+                  <span className="font-semibold text-[#0f172a]">
+                    {selectedResume ? selectedResume.file_name : 'No resume selected'}
+                  </span>
+                </p>
+              </div>
+              <Link href="/dashboard/matches" className="text-xs font-semibold text-[#059669] hover:underline">
+                Browse all jobs
+              </Link>
+            </div>
+
+            {jobs.length > 0 && (
+              <div>
+                <label htmlFor="discovered-job-select" className="mb-1.5 block text-xs font-semibold text-[#0f172a]">
+                  Select from Discovered Jobs (optional)
+                </label>
+                <select
+                  id="discovered-job-select"
+                  className="select"
+                  value={selectedJobId}
+                  onChange={(e) => handleSelectDiscoveredJob(e.target.value)}
+                >
+                  <option value="">— Or paste a custom job description below —</option>
+                  {jobs.map((j) => (
+                    <option key={j.id} value={j.id}>
+                      {j.title} — {j.company} ({j.location})
+                    </option>
+                  ))}
+                </select>
+              </div>
             )}
-            {toast.message}
-          </div>
-        ))}
+
+            <div>
+              <label htmlFor="job-title-input" className="mb-1.5 block text-xs font-semibold text-[#0f172a]">
+                Target Role Title
+              </label>
+              <input
+                id="job-title-input"
+                type="text"
+                className="input"
+                placeholder="e.g., Senior Full-Stack Engineer or Machine Learning Engineer"
+                value={jobTitle}
+                onChange={(e) => setJobTitle(e.target.value)}
+              />
+            </div>
+
+            <div>
+              <label htmlFor="job-desc-textarea" className="mb-1.5 block text-xs font-semibold text-[#0f172a]">
+                Job Description *
+              </label>
+              <textarea
+                id="job-desc-textarea"
+                rows={12}
+                className="textarea"
+                placeholder="Paste the full job description, required skills, preferred qualifications, and responsibilities..."
+                value={jobDescription}
+                onChange={(e) => setJobDescription(e.target.value)}
+                required
+              />
+              <div className="mt-1.5 flex justify-between text-[11px] text-[#64748b]">
+                <span>Minimum 20 characters required</span>
+                <span className="font-mono">{jobDescription.length} chars</span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#e2e8f0] pt-4">
+              <div className="text-xs text-[#64748b]">
+                Scored locally by our trained ML pipeline + Sentence Transformers + ATS engine.
+              </div>
+              <button
+                type="submit"
+                disabled={isAnalyzing || !selectedResume || selectedResume.status !== 'ready'}
+                className="btn btn-primary btn-lg"
+              >
+                {isAnalyzing ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Running ML Analysis…
+                  </>
+                ) : (
+                  <>
+                    Analyze Resume Fit
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
       </div>
     </div>
+  );
+}
+
+export default function UploadPage() {
+  return (
+    <Suspense fallback={<div className="p-6 text-sm text-[#64748b]">Loading workspace…</div>}>
+      <UploadAndAnalyzeInner />
+    </Suspense>
   );
 }

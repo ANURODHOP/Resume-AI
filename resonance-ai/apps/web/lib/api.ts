@@ -14,16 +14,15 @@
  * all components import from here, never from process.env directly.
  */
 
-import { createClient } from '@/lib/supabase/client';
+import { createClient, isSupabaseConfigured } from '@/lib/supabase/client';
 
 const API_BASE =
   process.env['NEXT_PUBLIC_API_URL'] ?? 'http://localhost:4000';
 
-// ─── Token Helper ─────────────────────────────────────────────────────────────
-// Uses refreshSession() proactively if the current access_token is expired or
-// within 60 seconds of expiry — prevents "Invalid or expired token" errors on
-// long-running sessions where the cached token has silently gone stale.
 async function getBearerToken(): Promise<string> {
+  if (!isSupabaseConfigured()) {
+    return 'local-dev-token';
+  }
   const supabase = createClient();
 
   // First, get the current cached session
@@ -544,3 +543,244 @@ export async function getInterviewReport(
 ): Promise<{ status: string; message?: string } | InterviewSession> {
   return apiFetch(`/api/v1/interview/report/${sessionId}`);
 }
+
+// ─── ML Resume Analysis, ATS & Job Discovery ─────────────────────────────────
+
+export type ATSCheckItem = {
+  name: string;
+  status: 'pass' | 'warn' | 'fail';
+  score: number;
+  max_score: number;
+  detail: string;
+};
+
+export type ATSReport = {
+  ats_score: number;
+  checks: ATSCheckItem[];
+  detected_sections: string[];
+  missing_sections: string[];
+  formatting_issues: string[];
+  keyword_alignment_pct: number;
+  matched_keywords: string[];
+  missing_keywords: string[];
+  suggestions: string[];
+  disclaimer: string;
+};
+
+export type FeatureContribution = {
+  feature: string;
+  label: string;
+  value: number;
+  impact: number;
+  direction: 'positive' | 'neutral' | 'negative';
+  explanation: string;
+};
+
+export type MLAnalysisResult = {
+  analysisId: string;
+  overall_job_match: number;
+  ats_compatibility: number;
+  skill_match: number;
+  experience_match: number;
+  project_relevance: number;
+  education_match: number;
+  semantic_similarity: number;
+  matching_skills: string[];
+  partial_skills: string[];
+  missing_skills: string[];
+  preferred_matching_skills: string[];
+  preferred_missing_skills: string[];
+  recommendations: string[];
+  feature_vector: Record<string, number>;
+  feature_contributions: FeatureContribution[];
+  ats_report: ATSReport;
+  parsed_resume: Record<string, unknown>;
+  job_requirements: {
+    title: string;
+    required_skills: string[];
+    preferred_skills: string[];
+    all_skills: string[];
+    min_years_experience: number | null;
+    education_requirements: string[];
+    experience_level: string;
+  };
+  model_info: {
+    model_name?: string;
+    model_version?: string;
+    dataset_version?: string;
+    validation_status?: string;
+    test_metrics?: Record<string, unknown>;
+  };
+  disclaimer: string;
+};
+
+export type StoredAnalysis = {
+  id: string;
+  resume_id: string;
+  resume_file_name?: string;
+  job_id: string | null;
+  job_title: string;
+  job_description: string;
+  overall_score: number;
+  ats_score: number;
+  skill_match_score: number;
+  experience_match_score: number;
+  project_relevance_score: number;
+  education_match_score: number;
+  semantic_similarity: number;
+  matching_skills: string[];
+  missing_skills: string[];
+  partial_skills: string[];
+  feature_vector: Record<string, number>;
+  explanation: {
+    feature_contributions?: FeatureContribution[];
+    preferred_matching_skills?: string[];
+    preferred_missing_skills?: string[];
+    job_requirements?: MLAnalysisResult['job_requirements'];
+    parsed_resume?: Record<string, unknown>;
+    model_info?: MLAnalysisResult['model_info'];
+    disclaimer?: string;
+  };
+  ats_details: ATSReport;
+  recommendations: string[];
+  model_version: string;
+  created_at: string;
+};
+
+export type DiscoveredJob = {
+  id: string;
+  external_id: string | null;
+  source: string;
+  title: string;
+  company: string;
+  description: string;
+  location: string;
+  location_type: 'remote' | 'onsite' | 'hybrid';
+  country: string;
+  visa_sponsorship: boolean;
+  salary_min: number | null;
+  salary_max: number | null;
+  salary_currency: string | null;
+  apply_url: string | null;
+  skills_required: string[];
+  experience_level: string | null;
+  experience_years_min: number | null;
+  fetched_at: string;
+};
+
+export type JobMLScore = {
+  job_id: string;
+  overall_score: number;
+  ats_score: number;
+  skill_match_score: number;
+  experience_match_score: number;
+  semantic_similarity: number;
+  matching_skills: string[];
+  missing_skills: string[];
+  experience_compatibility: string;
+  keyword_alignment_pct: number;
+  model_version: string;
+};
+
+export async function analyzeResumeWithML(payload: {
+  resumeId?: string;
+  resumeText?: string;
+  jobId?: string;
+  jobTitle?: string;
+  jobDescription: string;
+  file?: File;
+}): Promise<MLAnalysisResult> {
+  if (payload.file) {
+    const fd = new FormData();
+    fd.append('file', payload.file);
+    fd.append('jobDescription', payload.jobDescription);
+    if (payload.jobTitle) fd.append('jobTitle', payload.jobTitle);
+    if (payload.jobId) fd.append('jobId', payload.jobId);
+    return apiFetch('/api/v1/resumes/analyze', { method: 'POST', body: fd }, true);
+  }
+  return apiFetch('/api/v1/resumes/analyze', {
+    method: 'POST',
+    body: JSON.stringify({
+      resumeId: payload.resumeId,
+      resumeText: payload.resumeText,
+      jobId: payload.jobId,
+      jobTitle: payload.jobTitle,
+      jobDescription: payload.jobDescription,
+    }),
+  });
+}
+
+export async function getAnalysisHistory(): Promise<{
+  analyses: StoredAnalysis[];
+  summary: {
+    totalAnalyses: number;
+    latestScore: number | null;
+    latestAtsScore: number | null;
+    averageScore: number | null;
+    topMissingSkills: Array<{ skill: string; count: number }>;
+  };
+}> {
+  return apiFetch('/api/v1/analysis/history');
+}
+
+export async function getAnalysisById(id: string): Promise<{ analysis: StoredAnalysis }> {
+  return apiFetch(`/api/v1/analysis/${id}`);
+}
+
+export async function deleteAnalysisById(id: string): Promise<{ deletedId: string }> {
+  return apiFetch(`/api/v1/analysis/${id}`, { method: 'DELETE' });
+}
+
+export async function getMlModelInfo(): Promise<Record<string, unknown>> {
+  return apiFetch('/api/v1/analysis/model/info');
+}
+
+export async function listDiscoveredJobs(params: {
+  q?: string;
+  location?: string;
+  locationType?: string;
+  experienceLevel?: string;
+  skill?: string;
+  limit?: number;
+} = {}): Promise<{
+  jobs: DiscoveredJob[];
+  total: number;
+  savedJobIds: string[];
+  sources: string[];
+  lastUpdated: string | null;
+}> {
+  const qs = new URLSearchParams();
+  if (params.q) qs.set('q', params.q);
+  if (params.location) qs.set('location', params.location);
+  if (params.locationType) qs.set('locationType', params.locationType);
+  if (params.experienceLevel) qs.set('experienceLevel', params.experienceLevel);
+  if (params.skill) qs.set('skill', params.skill);
+  if (params.limit) qs.set('limit', String(params.limit));
+  return apiFetch(`/api/v1/jobs?${qs.toString()}`);
+}
+
+export async function syncPublicJobsNow(): Promise<{ synced: number; sources: string[] }> {
+  return apiFetch('/api/v1/jobs/sync', { method: 'POST' });
+}
+
+export async function matchJobsWithML(payload: {
+  resumeId: string;
+  jobIds?: string[];
+  limit?: number;
+}): Promise<{ matches: JobMLScore[] }> {
+  return apiFetch('/api/v1/jobs/match', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function toggleSaveJob(jobId: string, save: boolean): Promise<{ saved: boolean }> {
+  return apiFetch(`/api/v1/jobs/${jobId}/save`, {
+    method: save ? 'POST' : 'DELETE',
+  });
+}
+
+export async function listSavedJobs(): Promise<{ jobs: DiscoveredJob[] }> {
+  return apiFetch('/api/v1/jobs/saved/list');
+}
+

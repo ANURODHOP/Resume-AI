@@ -64,5 +64,11 @@ logs/
 coverage/
 .nyc_output/
 
+# Local workspace data & generated ML datasets
+.local-data/
+apps/**/.local-data/
+ml-service/datasets/processed/*.csv
+.pytest_cache/
+
 # Misc
 *.tsbuildinfo
