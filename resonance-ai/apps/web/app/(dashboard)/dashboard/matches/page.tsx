@@ -341,8 +341,16 @@ export default function JobDiscoveryPage() {
 
                     <div className="flex shrink-0 items-center gap-2">
                       {ml && (
-                        <span className="badge badge-emerald font-mono">
-                          {Math.round(ml.overall_score)}/100 Match
+                        <span
+                          className={`badge font-mono ${
+                            ml.match_tier === 'Strong Match'
+                              ? 'badge-emerald'
+                              : ml.match_tier === 'Weak Match'
+                                ? 'badge-neutral'
+                                : 'badge-warning'
+                          }`}
+                        >
+                          {Math.round(ml.overall_score)}/100 {ml.match_tier ? `· ${ml.match_tier}` : 'Match'}
                         </span>
                       )}
                       <button

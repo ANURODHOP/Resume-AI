@@ -51,8 +51,8 @@ const STEPS = [
   },
   {
     step: '02',
-    title: 'Target a Role or Job Listing',
-    desc: 'Paste any job description or select a live role from Job Discovery. Required skills, preferred skills, and experience thresholds are extracted automatically.',
+    title: 'Automatic Profiling & Job Matching',
+    desc: 'Our NLP & ML pipeline automatically identifies your career domain, recommends fitted roles, and scores live openings—or compare against a custom JD anytime.',
   },
   {
     step: '03',

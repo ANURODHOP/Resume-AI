@@ -169,215 +169,6 @@ export async function setActiveResume(id: string): Promise<{ resume: ResumeAsset
   return apiFetch(`/api/v1/resumes/${id}/set-active`, { method: 'PATCH' });
 }
 
-// ─── Bullet Rewriter ──────────────────────────────────────────────────────────
-
-export type BulletRewrite = {
-  original:      string;
-  rewritten:     string;
-  xyz_score:     number;
-  feedback:      string;
-  action_verb:   string;
-  keywords_used: string[];
-};
-
-export type BulletRewriteResult = {
-  rewrites: BulletRewrite[];
-};
-
-export type ResumeChange = {
-  priority:   'critical' | 'recommended' | 'optional';
-  location:   string;
-  issue:      string;
-  suggestion: string;
-};
-
-export type ResumeSection = {
-  name:    string;
-  score:   number;
-  changes: ResumeChange[];
-};
-
-export type ResumeAnalysis = {
-  overall_score: number;
-  summary:       string;
-  sections:      ResumeSection[];
-};
-
-export type RewriteOptions = {
-  jobDescription?: string;
-  notes?: string;
-};
-
-export async function rewriteBullets(
-  resumeId: string,
-  bullets: string[],
-  options: RewriteOptions = {},
-): Promise<BulletRewriteResult> {
-  return apiFetch(`/api/v1/resumes/${resumeId}/rewrite`, {
-    method: 'POST',
-    body: JSON.stringify({ bullets, ...options }),
-  });
-}
-
-export async function reviewResumeFull(
-  resumeId: string,
-  options: RewriteOptions = {},
-): Promise<{ analysis: ResumeAnalysis }> {
-  return apiFetch(`/api/v1/resumes/${resumeId}/full-review`, {
-    method: 'POST',
-    body: JSON.stringify(options),
-  });
-}
-
-export async function extractTextFromFile(file: File): Promise<{ text: string }> {
-  const formData = new FormData();
-  formData.append('file', file);
-  return apiFetch('/api/v1/util/extract-text', { method: 'POST', body: formData }, true);
-}
-
-// ─── Auto-Fix ─────────────────────────────────────────────────────────────────
-
-export type ResumeFix = {
-  section:       string;
-  location:      string;
-  issue:         string;
-  original_text: string;
-  fixed_text:    string;
-  priority:      'critical' | 'recommended' | 'optional';
-};
-
-export type ResumeFixResult = {
-  fixes:         ResumeFix[];
-  fixed_summary: string;
-};
-
-// User-provided context collected before fix generation
-export type ResumeContext = {
-  yearsOfExperience?: string;
-  currentJobTitle?:   string;
-  companies?:         string;
-  metrics?:           string;
-  skills?:            string;
-  education?:         string;
-  targetRole?:        string;
-  careerGapReason?:   string;
-};
-
-/**
- * POST /api/v1/resumes/:id/auto-fix
- * Sends the existing analysis + optional user context to generate concrete
- * Before → After text fixes. Context eliminates placeholders like [Metric].
- */
-export async function autoFixResume(
-  resumeId: string,
-  analysis: ResumeAnalysis,
-  context?: ResumeContext,
-): Promise<ResumeFixResult> {
-  return apiFetch(`/api/v1/resumes/${resumeId}/auto-fix`, {
-    method: 'POST',
-    body: JSON.stringify({ analysis, context }),
-  });
-}
-
-/**
- * PATCH /api/v1/resumes/:id/apply-fixes
- * Applies the generated fixes in-place to parsed_json in the DB.
- */
-export async function applyResumeFixes(
-  resumeId: string,
-  fixes: ResumeFix[],
-): Promise<{ applied: number; total: number }> {
-  return apiFetch(`/api/v1/resumes/${resumeId}/apply-fixes`, {
-    method: 'PATCH',
-    body: JSON.stringify({ fixes }),
-  });
-}
-
-// ─── Guided Fix ───────────────────────────────────────────────────────────────
-
-export type GuidedInput = {
-  issue:      string;
-  suggestion: string;
-  location:   string;
-  section:    string;
-  user_input: string;
-};
-
-/**
- * POST /api/v1/resumes/:id/guided-fix
- * Sends each detected issue with user context. Context is the source of truth
- * — no generic placeholders are generated.
- */
-export async function guidedFixResume(
-  resumeId: string,
-  guidedInputs: GuidedInput[],
-  context?: ResumeContext,
-): Promise<ResumeFixResult> {
-  return apiFetch(`/api/v1/resumes/${resumeId}/guided-fix`, {
-    method: 'POST',
-    body: JSON.stringify({ guidedInputs, context }),
-  });
-}
-
-
-
-/**
- * POST /api/v1/resumes/:id/download-resume
- * Downloads the updated DOCX/PDF file with fixes applied.
- * Returns a Blob on success; throws with the server error message on failure.
- */
-export async function downloadResumeFile(
-  resumeId: string,
-  fixes: ResumeFix[],
-  format: 'docx' | 'pdf'
-): Promise<Blob> {
-  const token = await getBearerToken();
-
-  // 90-second timeout — Word COM PDF generation can be slow
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 90_000);
-
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE}/api/v1/resumes/${resumeId}/download-resume`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ fixes, format }),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('Download timed out after 90 seconds. The server is taking too long — please try again.');
-    }
-    throw err;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-
-  if (!response.ok) {
-    // Try to read the server's JSON error message
-    let serverMsg = `Server error ${response.status}`;
-    try {
-      const errBody = await response.json() as { error?: { message?: string } };
-      if (errBody?.error?.message) serverMsg = errBody.error.message;
-    } catch { /* not JSON */ }
-    throw new Error(serverMsg);
-  }
-
-  // Confirm we actually got a binary file back (not an accidental JSON response)
-  const contentType = response.headers.get('Content-Type') ?? '';
-  if (contentType.includes('application/json')) {
-    // Server returned JSON even with a 2xx — something is wrong
-    let body: { error?: { message?: string } } = {};
-    try { body = await response.json(); } catch {}
-    throw new Error(body?.error?.message ?? 'Server returned JSON instead of a file.');
-  }
-
-  return response.blob();
-}
 
 /**
  * GET /api/v1/resumes/:id/matches
@@ -420,129 +211,6 @@ export async function updateUserProfile(data: {
 }
 
 
-// --- AI Interview Platform ---------------------------------------------------
-
-export enum InterviewState {
-  PRE_SETUP = 'PRE_SETUP',
-  SYSTEM_CHECK = 'SYSTEM_CHECK',
-  ACTIVE_INTERVIEW = 'ACTIVE_INTERVIEW',
-  SUBMITTING = 'SUBMITTING',
-  REPORT = 'REPORT',
-  ENDED = 'ENDED'
-}
-
-export type InterviewQuestion = {
-  id: string;
-  title: string;
-  question: string;
-  category: string;
-  difficulty: string;
-  type: 'behavioral' | 'technical' | 'coding' | 'system_design' | 'mixed';
-  expectedDuration: number;
-  maxWords: number;
-  evaluationRubric: string;
-  tags: string[];
-};
-
-export enum ViolationType {
-  TAB_SWITCH = 'TAB_SWITCH',
-  WINDOW_BLUR = 'WINDOW_BLUR',
-  FULLSCREEN_EXIT = 'FULLSCREEN_EXIT',
-  COPY_ATTEMPT = 'COPY_ATTEMPT',
-  PASTE_ATTEMPT = 'PASTE_ATTEMPT',
-  CUT_ATTEMPT = 'CUT_ATTEMPT',
-  RIGHT_CLICK = 'RIGHT_CLICK',
-  DEVTOOLS_SHORTCUT = 'DEVTOOLS_SHORTCUT',
-  PHONE_DETECTED = 'PHONE_DETECTED',
-  MULTIPLE_PEOPLE = 'MULTIPLE_PEOPLE',
-  PERSON_MISSING = 'PERSON_MISSING',
-  CAMERA_LOST = 'CAMERA_LOST'
-}
-
-export type InterviewViolation = {
-  id: string;
-  type: ViolationType;
-  timestamp: string;
-  severity: 'low' | 'medium' | 'high';
-  metadata?: Record<string, unknown>;
-};
-
-export type InterviewReport = {
-  overallScore: number;
-  technicalAccuracy: number;
-  problemSolving: number;
-  communication: number;
-  completeness: number;
-  clarity: number;
-  recommendation: 'Hire' | 'Borderline' | 'No Hire';
-  strengths: string[];
-  weaknesses: string[];
-  questionBreakdown: Array<{
-    questionId: string;
-    question: string;
-    userAnswer: string;
-    aiScore: number;
-    feedback: string;
-    idealAnswer: string;
-    suggestedImprovement: string;
-  }>;
-};
-
-export type InterviewSession = {
-  id: string;
-  status: 'pending' | 'active' | 'completed' | 'error';
-  questions: InterviewQuestion[];
-  answers?: Array<{ questionId: string; text: string }>;
-  violations?: InterviewViolation[];
-  metrics?: Record<string, unknown>;
-  report?: InterviewReport;
-  duration_seconds?: number;
-  started_at?: string;
-  completed_at?: string;
-};
-
-export async function generateInterviewQuestions(data: {
-  resumeId: string;
-  difficulty: string;
-  type: string;
-  count: number;
-}): Promise<{ questions: InterviewQuestion[] }> {
-  return apiFetch('/api/v1/interview/generate-questions', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function createInterviewSession(data: {
-  resumeId: string;
-  questions: InterviewQuestion[];
-}): Promise<{ sessionId: string }> {
-  return apiFetch('/api/v1/interview/sessions', {
-    method: 'POST',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function submitInterviewSession(
-  sessionId: string,
-  data: {
-    answers: Array<{ questionId: string; text: string }>;
-    metrics: Record<string, unknown>;
-    violations: InterviewViolation[];
-    durationSeconds?: number;
-  }
-): Promise<{ report: InterviewReport }> {
-  return apiFetch(`/api/v1/interview/sessions/${sessionId}/submit`, {
-    method: 'PATCH',
-    body: JSON.stringify(data),
-  });
-}
-
-export async function getInterviewReport(
-  sessionId: string
-): Promise<{ status: string; message?: string } | InterviewSession> {
-  return apiFetch(`/api/v1/interview/report/${sessionId}`);
-}
 
 // ─── ML Resume Analysis, ATS & Job Discovery ─────────────────────────────────
 
@@ -561,6 +229,7 @@ export type ATSReport = {
   missing_sections: string[];
   formatting_issues: string[];
   keyword_alignment_pct: number;
+  match_tier?: 'Strong Match' | 'Potential Match' | 'Weak Match';
   matched_keywords: string[];
   missing_keywords: string[];
   suggestions: string[];
@@ -633,6 +302,10 @@ export type StoredAnalysis = {
   partial_skills: string[];
   feature_vector: Record<string, number>;
   explanation: {
+    analysis_mode?: 'automatic_profile' | 'custom_jd';
+    candidate_profile?: CandidateProfileSummary;
+    recommended_roles?: RoleRecommendation[];
+    matched_jobs_preview?: RecommendedJobMatch[];
     feature_contributions?: FeatureContribution[];
     preferred_matching_skills?: string[];
     preferred_missing_skills?: string[];
@@ -661,6 +334,7 @@ export type DiscoveredJob = {
   salary_min: number | null;
   salary_max: number | null;
   salary_currency: string | null;
+  salary_text?: string | null;
   apply_url: string | null;
   skills_required: string[];
   experience_level: string | null;
@@ -679,6 +353,7 @@ export type JobMLScore = {
   missing_skills: string[];
   experience_compatibility: string;
   keyword_alignment_pct: number;
+  match_tier?: 'Strong Match' | 'Potential Match' | 'Weak Match';
   model_version: string;
 };
 
@@ -784,3 +459,71 @@ export async function listSavedJobs(): Promise<{ jobs: DiscoveredJob[] }> {
   return apiFetch('/api/v1/jobs/saved/list');
 }
 
+
+export type CareerDomainMatch = {
+  domain: string;
+  fit_score: number;
+  matching_skills: string[];
+};
+
+export type CandidateProfileSummary = {
+  name: string;
+  email: string;
+  phone: string | null;
+  linkedin: string | null;
+  github: string | null;
+  summary: string | null;
+  degree_specialization: string;
+  detected_experience_level: string;
+  total_experience_years: number;
+  internship_count: number;
+  project_count: number;
+  strongest_skills: string[];
+  career_domains: CareerDomainMatch[];
+  search_queries: string[];
+  capability_summary: string;
+};
+
+export type RoleRecommendation = {
+  role_title: string;
+  domain: string;
+  match_score: number;
+  match_tier: 'Strong Match' | 'Potential Match' | 'Weak Match';
+  why_qualified: string;
+  matching_skills: string[];
+  missing_qualifications: string[];
+};
+
+export type RecommendedJobMatch = DiscoveredJob & {
+  salary_text?: string | null;
+  ml_score: (JobMLScore & {
+    match_tier?: 'Strong Match' | 'Potential Match' | 'Weak Match';
+  }) | null;
+};
+
+export type AutoRecommendResult = {
+  analysisId: string;
+  resumeId: string;
+  resumeFileName: string;
+  candidate_profile: CandidateProfileSummary;
+  recommended_roles: RoleRecommendation[];
+  available_jobs: RecommendedJobMatch[];
+  resume_analysis: MLAnalysisResult;
+  parsed_resume: Record<string, unknown>;
+  job_provider: {
+    available: boolean;
+    error: string | null;
+    sources: string[];
+    total_scored: number;
+  };
+};
+
+export async function autoRecommendForResume(
+  resumeId: string,
+  options: { refreshJobs?: boolean } = {},
+): Promise<AutoRecommendResult> {
+  const qs = options.refreshJobs ? '?refreshJobs=1' : '';
+  return apiFetch(`/api/v1/resumes/${resumeId}/auto-recommend${qs}`, {
+    method: 'POST',
+  });
+}

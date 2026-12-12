@@ -7,9 +7,13 @@ import { getAnalysisById, type StoredAnalysis } from '@/lib/api';
 import {
   AlertTriangle,
   ArrowLeft,
+  Briefcase,
+  Building2,
   CheckCircle2,
   Download,
+  ExternalLink,
   FileCheck2,
+  MapPin,
   Printer,
   ShieldAlert,
   XCircle,
@@ -140,8 +144,15 @@ export default function AnalysisResultsPage() {
   const ats = analysis.ats_details;
   const modelInfo = analysis.explanation?.model_info ?? {};
   const parsedResume = analysis.explanation?.parsed_resume ?? {};
+  const candidateProfile = analysis.explanation?.candidate_profile;
+  const recommendedRoles = analysis.explanation?.recommended_roles ?? [];
+  const matchedJobsPreview = analysis.explanation?.matched_jobs_preview ?? [];
   const prefMatched = analysis.explanation?.preferred_matching_skills ?? [];
   const prefMissing = analysis.explanation?.preferred_missing_skills ?? [];
+
+  const candidateDisplayName =
+    candidateProfile?.name ||
+    String(parsedResume['name'] || parsedResume['full_name'] || '');
 
   const matchLabel =
     analysis.overall_score >= 75
@@ -172,11 +183,33 @@ export default function AnalysisResultsPage() {
           <h1 className="mt-1 text-2xl font-bold tracking-tight text-[#0f172a]">
             {analysis.job_title}
           </h1>
-          <p className="mt-0.5 text-xs text-[#64748b]">
-            Resume: <span className="font-semibold text-[#0f172a]">{analysis.resume_file_name || 'Uploaded Resume'}</span>
-            {' · '}Evaluated {new Date(analysis.created_at).toLocaleString()}
-            {' · '}Model <span className="font-mono">{String(modelInfo.model_name || analysis.model_version)}</span>
-          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#64748b]">
+            {candidateDisplayName && (
+              <>
+                <span className="font-semibold text-[#0f172a]">{candidateDisplayName}</span>
+                <span>·</span>
+              </>
+            )}
+            {candidateProfile?.detected_experience_level && (
+              <span className="badge badge-emerald py-0 text-[10px]">
+                {candidateProfile.detected_experience_level}
+              </span>
+            )}
+            {(candidateProfile?.career_domains ?? []).map((d) => (
+              <span key={d.domain} className="badge badge-info py-0 text-[10px]">
+                {d.domain}
+              </span>
+            ))}
+            <span>
+              Resume: <span className="font-semibold text-[#0f172a]">{analysis.resume_file_name || 'Uploaded Resume'}</span>
+            </span>
+            <span>·</span>
+            <span>Evaluated {new Date(analysis.created_at).toLocaleString()}</span>
+            <span>·</span>
+            <span>
+              Model <span className="font-mono">{String(modelInfo.model_name || analysis.model_version)}</span>
+            </span>
+          </div>
         </div>
 
         <div className="no-print flex flex-wrap gap-2">
@@ -258,6 +291,118 @@ export default function AnalysisResultsPage() {
         {analysis.explanation?.disclaimer ??
           'Scores are computed by a supervised ML model and ATS parser heuristics for guidance and do not guarantee hiring or interview outcomes.'}
       </div>
+
+      {/* ── SECOND SECTION: Recommended Job Roles (when auto-profiled) ──── */}
+      {recommendedRoles.length > 0 && (
+        <section className="card p-6">
+          <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+            <div>
+              <h2 className="text-base font-bold text-[#0f172a]">
+                Recommended Job Roles &amp; Career Categories
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748b]">
+                Matched automatically from your extracted technical profile and qualifications.
+              </p>
+            </div>
+            <Link href="/dashboard/matches" className="text-xs font-semibold text-[#059669] hover:underline">
+              Explore All Jobs
+            </Link>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {recommendedRoles.map((role) => (
+              <div key={role.role_title} className="rounded-lg border border-[#e2e8f0] bg-[#f8fafc] p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-[#64748b]">
+                      {role.domain}
+                    </div>
+                    <div className="text-sm font-bold text-[#0f172a]">{role.role_title}</div>
+                  </div>
+                  <span
+                    className={`badge py-0 text-[10px] ${
+                      role.match_tier === 'Strong Match'
+                        ? 'badge-emerald'
+                        : role.match_tier === 'Potential Match'
+                          ? 'badge-warning'
+                          : 'badge-neutral'
+                    }`}
+                  >
+                    {Math.round(role.match_score)}/100 · {role.match_tier}
+                  </span>
+                </div>
+                <p className="mt-2 text-xs text-[#475569]">{role.why_qualified}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* ── THIRD SECTION: Available Matched Job Listings ────────────────── */}
+      {matchedJobsPreview.length > 0 && (
+        <section className="card p-6">
+          <div className="mb-4 flex items-center justify-between">
+            <div>
+              <h2 className="flex items-center gap-2 text-base font-bold text-[#0f172a]">
+                <Briefcase className="h-4 w-4 text-[#059669]" />
+                Available Job Listings Matched to This Resume
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748b]">
+                Real openings scored by the trained ML pipeline.
+              </p>
+            </div>
+          </div>
+          <div className="grid gap-3 md:grid-cols-2">
+            {matchedJobsPreview.slice(0, 6).map((job) => (
+              <div key={job.id} className="flex flex-col justify-between rounded-lg border border-[#e2e8f0] p-4 text-xs">
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="font-bold text-sm text-[#0f172a]">{job.title}</div>
+                    {job.ml_score && (
+                      <span className="badge badge-emerald font-mono shrink-0">
+                        {Math.round(job.ml_score.overall_score)}/100
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[#475569]">
+                    <span className="inline-flex items-center gap-1">
+                      <Building2 className="h-3.5 w-3.5 text-[#64748b]" />
+                      {job.company}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <MapPin className="h-3.5 w-3.5 text-[#64748b]" />
+                      {job.location}
+                    </span>
+                  </div>
+                  {job.ml_score && (
+                    <div className="mt-2 text-[11px] text-[#64748b]">
+                      {job.ml_score.matching_skills.length > 0 && (
+                        <span>Matched: {job.ml_score.matching_skills.slice(0, 4).join(', ')}</span>
+                      )}
+                      {job.ml_score.missing_skills.length > 0 && (
+                        <span className="ml-2 text-[#991b1b]">
+                          Missing: {job.ml_score.missing_skills.slice(0, 3).join(', ')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+                {job.apply_url && (
+                  <div className="mt-3 border-t border-[#f1f5f9] pt-2.5 text-right">
+                    <a
+                      href={job.apply_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-semibold text-[#059669] hover:underline"
+                    >
+                      Apply Now <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* ── Skills Breakdown ─────────────────────────────────────────────── */}
       <div className="grid gap-6 lg:grid-cols-3">

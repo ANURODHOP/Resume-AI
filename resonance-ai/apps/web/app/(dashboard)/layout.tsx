@@ -12,19 +12,15 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
-  Mic,
   Settings,
-  Sparkles,
   X,
 } from 'lucide-react';
 
 const NAV_ITEMS = [
   { href: '/dashboard', label: 'Overview', icon: LayoutDashboard, exact: true },
-  { href: '/dashboard/upload', label: 'Analyze & Resumes', icon: FileText, exact: false },
+  { href: '/dashboard/upload', label: 'Upload & Match', icon: FileText, exact: false },
   { href: '/dashboard/matches', label: 'Job Discovery', icon: Briefcase, exact: false },
   { href: '/dashboard/history', label: 'Analysis History', icon: History, exact: false },
-  { href: '/dashboard/rewrite', label: 'Bullet Editor', icon: Sparkles, exact: false },
-  { href: '/dashboard/interview', label: 'Mock Interview', icon: Mic, exact: false },
   { href: '/dashboard/settings', label: 'Profile & Settings', icon: Settings, exact: false },
 ];
 
