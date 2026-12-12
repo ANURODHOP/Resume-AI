@@ -896,6 +896,14 @@ resumesRouter.post('/:id/rewrite', requireAuth, async (req: Request, res: Respon
     return;
   }
 
+  if (isLocalMode()) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'OPTIONAL_GEMINI_FEATURE', message: 'AI rewrite is an optional Gemini feature and is not available in local mode.' },
+    });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   const { data: resume } = await supabase
     .from('resumes')
@@ -954,6 +962,14 @@ resumesRouter.post('/:id/full-review', requireAuth, async (req: Request, res: Re
     res.status(400).json({
       success: false,
       error: { code: 'INVALID_BODY', message: bodyParsed.error.flatten() },
+    });
+    return;
+  }
+
+  if (isLocalMode()) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'OPTIONAL_GEMINI_FEATURE', message: 'AI full-review is an optional Gemini feature and is not available in local mode.' },
     });
     return;
   }
@@ -1075,6 +1091,14 @@ resumesRouter.post('/:id/auto-fix', requireAuth, async (req: Request, res: Respo
     return;
   }
 
+  if (isLocalMode()) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'OPTIONAL_GEMINI_FEATURE', message: 'This optional Gemini feature is not available in local mode.' },
+    });
+    return;
+  }
+
   const supabase = getSupabaseAdmin();
   const { data: resume } = await supabase
     .from('resumes')
@@ -1160,6 +1184,14 @@ resumesRouter.post('/:id/guided-fix', requireAuth, async (req: Request, res: Res
     res.status(400).json({
       success: false,
       error: { code: 'INVALID_BODY', message: bodyParsed.error.flatten() },
+    });
+    return;
+  }
+
+  if (isLocalMode()) {
+    res.status(400).json({
+      success: false,
+      error: { code: 'OPTIONAL_GEMINI_FEATURE', message: 'This optional Gemini feature is not available in local mode.' },
     });
     return;
   }
