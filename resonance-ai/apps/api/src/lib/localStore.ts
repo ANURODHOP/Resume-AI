@@ -31,6 +31,7 @@ export type LocalJobRecord = {
   salary_min: number | null;
   salary_max: number | null;
   salary_currency: string | null;
+  salary_text?: string | null;
   apply_url: string | null;
   skills_required: string[];
   experience_level: string | null;

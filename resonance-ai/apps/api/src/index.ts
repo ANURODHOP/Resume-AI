@@ -8,7 +8,6 @@ import { logger } from './lib/logger.js';
 import { apiRateLimit } from './middleware/rateLimit.js';
 import { requestLogger } from './middleware/requestLogger.js';
 import { resumesRouter } from './routes/resumes.js';
-import { interviewRouter } from './routes/interview.js';
 import { userRouter } from './routes/user.js';
 import { utilRouter } from './routes/util.js';
 import { jobsRouter } from './routes/jobs.js';
@@ -55,7 +54,6 @@ app.use(apiRateLimit);
 app.use('/api/v1/resumes', resumesRouter);
 app.use('/api/v1/jobs', jobsRouter);
 app.use('/api/v1/analysis', analysisRouter);
-app.use('/api/v1/interview', interviewRouter);
 app.use('/api/v1/user', userRouter);
 app.use('/api/v1/util', utilRouter);
 

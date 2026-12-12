@@ -25,6 +25,7 @@ from embeddings.encoder import (
 )
 from feature_engineering.features import compute_match_signals, feature_vector_to_array
 from inference.predictor import ModelNotLoadedError, predictor
+from profiling.profiler import classify_match_tier, recommend_profile_and_roles
 from resume_parser.extractor import extract_docx_document, extract_pdf_document
 from resume_parser.parser import parse_resume_document, parse_resume_text
 from resume_parser.sanitizer import ResumeSanitizationError, sanitize_docx, sanitize_pdf
@@ -41,6 +42,8 @@ from schemas import (
     ParseRequest,
     ParsedResume,
     ProcessResumeRequest,
+    ProfileRecommendationResponse,
+    RecommendProfileRequest,
 )
 from services.auth import verify_internal_secret
 from services.storage import download_storage_bytes
@@ -369,6 +372,17 @@ async def match_jobs_batch(request: BatchMatchRequest) -> list[BatchMatchItem]:
         else:
             exp_compat = f"{parsed.total_experience} yrs parsed ({reqs.experience_level} level)"
 
+        tier = classify_match_tier(
+            overall_score=score,
+            required_skill_coverage=signals.features.required_skill_coverage,
+            matching_skills=signals.matching_skills,
+            missing_skills=signals.missing_skills,
+            min_years_required=reqs.min_years_experience,
+            candidate_years=parsed.total_experience,
+            project_relevance=signals.features.project_relevance,
+            semantic_similarity=signals.features.semantic_similarity,
+        )
+
         results.append(
             BatchMatchItem(
                 job_id=job.job_id,
@@ -381,12 +395,37 @@ async def match_jobs_batch(request: BatchMatchRequest) -> list[BatchMatchItem]:
                 missing_skills=signals.missing_skills,
                 experience_compatibility=exp_compat,
                 keyword_alignment_pct=ats.keyword_alignment_pct,
+                match_tier=tier,
                 model_version=str(predictor.metadata.get("model_version", "unknown")),
             )
         )
 
     results.sort(key=lambda r: r.overall_score, reverse=True)
     return results
+
+
+@app.post(
+    "/recommend-profile",
+    response_model=ProfileRecommendationResponse,
+    dependencies=[Depends(verify_internal_secret)],
+    tags=["ML"],
+)
+async def recommend_profile_endpoint(
+    request: RecommendProfileRequest,
+) -> ProfileRecommendationResponse:
+    try:
+        return recommend_profile_and_roles(
+            parsed_resume=request.parsed_resume,
+            resume_text=request.resume_text,
+            layout_metadata=request.layout_metadata,
+        )
+    except ModelNotLoadedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
 
 if __name__ == "__main__":

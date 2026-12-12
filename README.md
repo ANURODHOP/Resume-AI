@@ -21,6 +21,7 @@ resonance-ai/
 │   ├── training/             # Cross-validated comparison (LogReg, RandomForest, XGBoost, LightGBM)
 │   ├── evaluation/           # Metrics, confusion matrices, ROC, calibration & feature plots
 │   ├── inference/            # Saved model loader & explainable feature attribution
+│   ├── profiling/            # Automatic candidate profiling, domain detection & role recommendation
 │   └── models/               # Saved model artifact (best_model.joblib) & model_metadata.json
 ├── packages/
 │   └── shared-types/         # Shared Zod schemas & TypeScript contracts
@@ -53,9 +54,9 @@ resonance-ai/
 5. **Independent ATS Compatibility Engine (`ml-service/ats_checker/`)**:
    - Evaluates contact completeness, standard heading recognition, table/multi-column layout risks, text readability/OCR status, length consistency, font/symbol hygiene, and job keyword alignment separately from ML job suitability.
 
-6. **Gemini Separation**:
-   - Gemini is **not** used for resume scoring, job matching, or embeddings.
-   - Optional bullet rewriting (`POST /api/v1/resumes/:id/rewrite`) and mock interview generation remain clearly separated and require `GEMINI_API_KEY` only if used.
+6. **Automatic Career Profiling & Job Matching (`ml-service/profiling/`)**:
+   - Uploading a resume automatically extracts structured candidate attributes, detects experience level (including internships and academic projects), classifies career domains, recommends fitted job roles, queries live public job feeds (Remotive & Arbeitnow), and scores available openings with the trained ML pipeline—making custom job descriptions completely optional.
+   - Gemini API is not required for resume parsing, scoring, or job recommendations.
 
 ---
 
@@ -94,7 +95,6 @@ Copy the example files (all variables work out-of-the-box in local workspace mod
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | `api` & `ml-service` | Production only | Supabase Postgres + Storage (auto-falls back to local `.local-data/` in dev when unset) |
 | `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY` | `web` | Production only | Supabase Auth SSR client |
 | `NEXT_PUBLIC_API_URL` | `web` | No (default `http://localhost:4000`) | Node API base URL |
-| `GEMINI_API_KEY` | `api` | Optional | Only for optional Bullet Rewriter & Mock Interview |
 | `ADZUNA_APP_ID`, `ADZUNA_APP_KEY`, `JSEARCH_API_KEY` | `api` | Optional | Additional job feeds (Remotive & Arbeitnow public APIs work with zero keys) |
 
 ### 3. Prepare Dataset & Train ML Model (Optional — pre-trained artifact included in `ml-service/models/`)

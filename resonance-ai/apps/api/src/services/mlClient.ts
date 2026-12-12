@@ -140,6 +140,30 @@ export async function matchJobsWithML(payload: {
   }
 }
 
+export async function recommendProfileWithML(payload: {
+  parsed_resume?: Record<string, unknown> | undefined;
+  resume_text?: string | undefined;
+  layout_metadata?: Record<string, unknown> | undefined;
+}): Promise<Record<string, unknown>> {
+  try {
+    const resp = await axios.post<Record<string, unknown>>(
+      `${config.mlServiceUrl}/recommend-profile`,
+      payload,
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          ...makeHmacHeaders(),
+        },
+        timeout: 90_000,
+      },
+    );
+    return resp.data;
+  } catch (err) {
+    logger.error({ err }, 'ML recommend-profile request failed');
+    throw mapAxiosError(err, 'ML profiling & recommendation service unavailable');
+  }
+}
+
 export async function embedTextWithML(text: string, targetDim: number = 768): Promise<number[]> {
   try {
     const resp = await axios.post<{ embedding: number[] }>(

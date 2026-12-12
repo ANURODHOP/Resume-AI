@@ -221,3 +221,33 @@ def test_fastapi_endpoints():
             assert "Python" in body["matching_skills"]
             assert "Kubernetes" in body["preferred_missing_skills"]
             assert len(body["feature_contributions"]) == 12
+
+            # Test automatic /recommend-profile for entry-level ML candidate with projects
+            rec_resp = client.post(
+                "/recommend-profile",
+                json={
+                    "resume_text": (
+                        "Priya Sharma\npriya.sharma@email.com | +91 9876543210\n"
+                        "Summary\nComputer Science undergraduate focused on Machine Learning, Python, and NLP.\n"
+                        "Skills\nPython, Scikit-learn, TensorFlow, Pandas, NumPy, SQL, Git\n"
+                        "Experience\nMachine Learning Intern | AI Labs | Jun 2025 - Aug 2025\n"
+                        "- Built text classification pipeline using Scikit-learn and TensorFlow.\n"
+                        "Projects\nSmart Resume Analyzer | Python, Scikit-learn, Pandas\n"
+                        "- Trained supervised classifiers and evaluated ROC-AUC across held-out data.\n"
+                        "Education\nB.Tech in Computer Science, 2026\n"
+                    )
+                },
+            )
+            assert rec_resp.status_code == 200
+            rec = rec_resp.json()
+            assert rec["candidate_profile"]["name"] == "Priya Sharma"
+            assert rec["candidate_profile"]["internship_count"] == 1
+            assert "Internship" in rec["candidate_profile"]["detected_experience_level"] or "Entry" in rec["candidate_profile"]["detected_experience_level"]
+            assert "Priya" not in " ".join(rec["candidate_profile"]["search_queries"])
+            role_titles = [r["role_title"] for r in rec["recommended_roles"]]
+            assert len(role_titles) >= 2
+            assert any("Machine Learning" in t or "Data" in t or "Python" in t for t in role_titles)
+            assert not any("UX / Product Design" in t for t in role_titles)
+            assert 0 <= rec["resume_analysis"]["overall_job_match"] <= 100
+            assert 0 <= rec["resume_analysis"]["ats_compatibility"] <= 100
+
